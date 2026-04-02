@@ -26,6 +26,9 @@ String serializeState(const ReaderBookState& state) {
   profile["extraParagraphSpacing"] = state.profile.settings.extraParagraphSpacing;
   profile["screenMargin"] = state.profile.settings.screenMargin;
   profile["hyphenationEnabled"] = state.profile.settings.hyphenationEnabled;
+  profile["embeddedStyle"] = state.profile.settings.embeddedStyle;
+  profile["textAntiAliasing"] = state.profile.settings.textAntiAliasing;
+  profile["imageRendering"] = state.profile.settings.imageRendering;
 
   JsonArray bookmarks = doc["bookmarks"].to<JsonArray>();
   for (const ReaderBookmark& bookmark : state.bookmarks) {
@@ -88,6 +91,9 @@ void ReaderSettingsSnapshot::captureCurrent() {
   extraParagraphSpacing = SETTINGS.extraParagraphSpacing;
   screenMargin = SETTINGS.screenMargin;
   hyphenationEnabled = SETTINGS.hyphenationEnabled;
+  embeddedStyle = SETTINGS.embeddedStyle;
+  textAntiAliasing = SETTINGS.textAntiAliasing;
+  imageRendering = SETTINGS.imageRendering;
 }
 
 void ReaderSettingsSnapshot::apply() const {
@@ -99,6 +105,9 @@ void ReaderSettingsSnapshot::apply() const {
   SETTINGS.extraParagraphSpacing = extraParagraphSpacing;
   SETTINGS.screenMargin = screenMargin;
   SETTINGS.hyphenationEnabled = hyphenationEnabled;
+  SETTINGS.embeddedStyle = embeddedStyle;
+  SETTINGS.textAntiAliasing = textAntiAliasing;
+  SETTINGS.imageRendering = imageRendering;
 }
 
 void ReaderBookProfile::captureCurrentSettings() {
@@ -141,7 +150,7 @@ bool ReaderBookStateStore::load(const std::string& cachePath, ReaderBookState& o
   }
 
   const uint8_t version = doc["version"] | static_cast<uint8_t>(0);
-  if (version != FILE_VERSION) {
+  if (version != 1 && version != FILE_VERSION) {
     LOG_ERR(MODULE, "Unknown reader state version %u", version);
     return false;
   }
@@ -157,6 +166,9 @@ bool ReaderBookStateStore::load(const std::string& cachePath, ReaderBookState& o
       readUint8(profile, "extraParagraphSpacing", SETTINGS.extraParagraphSpacing);
   outState.profile.settings.screenMargin = readUint8(profile, "screenMargin", SETTINGS.screenMargin);
   outState.profile.settings.hyphenationEnabled = readUint8(profile, "hyphenationEnabled", SETTINGS.hyphenationEnabled);
+  outState.profile.settings.embeddedStyle = readUint8(profile, "embeddedStyle", SETTINGS.embeddedStyle);
+  outState.profile.settings.textAntiAliasing = readUint8(profile, "textAntiAliasing", SETTINGS.textAntiAliasing);
+  outState.profile.settings.imageRendering = readUint8(profile, "imageRendering", SETTINGS.imageRendering);
 
   JsonArrayConst bookmarks = doc["bookmarks"].as<JsonArrayConst>();
   outState.bookmarks.reserve(std::min(bookmarks.size(), MAX_BOOKMARKS));

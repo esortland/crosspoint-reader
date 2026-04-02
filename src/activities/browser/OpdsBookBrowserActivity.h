@@ -1,7 +1,9 @@
 #pragma once
 #include <OpdsParser.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -43,15 +45,34 @@ class OpdsBookBrowserActivity final : public Activity {
   std::string statusMessage;
   size_t downloadProgress = 0;
   size_t downloadTotal = 0;
+  TaskHandle_t workerTaskHandle = nullptr;
+  SemaphoreHandle_t workerMutex = nullptr;
+  bool cancelRequested = false;
+  bool pendingNavigateBack = false;
+  std::vector<OpdsEntry> pendingEntries;
+  std::string pendingCompletedPath;
+  std::string pendingErrorMessage;
+  BrowserState pendingState = BrowserState::CHECK_WIFI;
+  bool pendingResultReady = false;
+
+  enum class WorkerMode { FETCH, DOWNLOAD };
+  WorkerMode workerMode = WorkerMode::FETCH;
+  std::string workerUrl;
+  std::string workerDestPath;
 
   void checkAndConnectWifi();
   void launchWifiSelection();
   void onWifiSelectionComplete(bool connected);
-  void fetchFeed(const std::string& path);
+  void beginFetch(const std::string& path);
   void navigateToEntry(const OpdsEntry& entry);
   void navigateBack();
-  void downloadBook(const OpdsEntry& book);
+  void beginDownload(const OpdsEntry& book);
   std::string buildDownloadPath(const OpdsEntry& book) const;
   std::string makeUniquePath(const std::string& preferredPath) const;
+  void launchWorker(WorkerMode mode, const std::string& url, const std::string& destPath = "");
+  void cancelWorker();
+  void consumeWorkerResult();
+  void handleDownloadComplete();
+  static void workerTaskTrampoline(void* ctx);
   bool preventAutoSleep() override { return true; }
 };

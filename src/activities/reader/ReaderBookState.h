@@ -12,6 +12,9 @@ struct ReaderSettingsSnapshot {
   uint8_t extraParagraphSpacing = 0;
   uint8_t screenMargin = 0;
   uint8_t hyphenationEnabled = 0;
+  uint8_t embeddedStyle = 0;
+  uint8_t textAntiAliasing = 0;
+  uint8_t imageRendering = 0;
 
   void captureCurrent();
   void apply() const;
@@ -38,7 +41,7 @@ struct ReaderBookState {
 
 class ReaderBookStateStore {
  public:
-  static constexpr uint8_t FILE_VERSION = 1;
+  static constexpr uint8_t FILE_VERSION = 2;
   static constexpr size_t MAX_BOOKMARKS = 32;
 
   static std::string getStatePath(const std::string& cachePath);

@@ -26,6 +26,17 @@ class HttpDownloader {
     explicit operator bool() const { return fn != nullptr; }
   };
 
+  struct AbortCallback {
+    void* ctx;
+    bool (*fn)(void* ctx);
+
+    constexpr AbortCallback() : ctx(nullptr), fn(nullptr) {}
+    constexpr AbortCallback(void* callbackCtx, bool (*callbackFn)(void*)) : ctx(callbackCtx), fn(callbackFn) {}
+
+    bool shouldAbort() const { return fn && fn(ctx); }
+    explicit operator bool() const { return fn != nullptr; }
+  };
+
   enum DownloadError {
     OK = 0,
     HTTP_ERROR,
@@ -42,6 +53,7 @@ class HttpDownloader {
   static bool fetchUrl(const std::string& url, std::string& outContent);
 
   static bool fetchUrl(const std::string& url, Stream& stream);
+  static DownloadError fetchUrlToStream(const std::string& url, Stream& stream, AbortCallback abort = AbortCallback());
 
   /**
    * Download a file to the SD card.
@@ -51,5 +63,6 @@ class HttpDownloader {
    * @return DownloadError indicating success or failure type
    */
   static DownloadError downloadToFile(const std::string& url, const std::string& destPath,
-                                      ProgressCallback progress = ProgressCallback());
+                                      ProgressCallback progress = ProgressCallback(),
+                                      AbortCallback abort = AbortCallback());
 };

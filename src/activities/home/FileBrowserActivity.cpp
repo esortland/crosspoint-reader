@@ -294,12 +294,16 @@ void FileBrowserActivity::render(RenderLock&&) {
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
   const auto& metrics = UITheme::getInstance().getMetrics();
+  const bool showActionHint = !files.empty() && selectorIndex < files.size() && !files[selectorIndex].empty();
+  const bool selectedIsFile = showActionHint && files[selectorIndex].back() != '/';
+  const int actionHintHeight = showActionHint ? renderer.getLineHeight(UI_10_FONT_ID) : 0;
 
   std::string folderName = (basepath == "/") ? tr(STR_SD_CARD) : basepath.substr(basepath.rfind('/') + 1);
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, folderName.c_str());
 
   const int contentTop = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
-  const int contentHeight = pageHeight - contentTop - metrics.buttonHintsHeight - metrics.verticalSpacing;
+  const int contentHeight =
+      pageHeight - contentTop - metrics.buttonHintsHeight - metrics.verticalSpacing * 2 - actionHintHeight;
   if (files.empty()) {
     renderer.drawText(UI_10_FONT_ID, metrics.contentSidePadding, contentTop + 20, tr(STR_NO_FILES_FOUND));
   } else {
@@ -307,6 +311,12 @@ void FileBrowserActivity::render(RenderLock&&) {
         renderer, Rect{0, contentTop, pageWidth, contentHeight}, files.size(), selectorIndex,
         [this](int index) { return getFileName(files[index]); }, nullptr,
         [this](int index) { return UITheme::getFileIcon(files[index]); });
+  }
+
+  if (showActionHint) {
+    renderer.drawCenteredText(
+        UI_10_FONT_ID, contentTop + contentHeight + metrics.verticalSpacing,
+        selectedIsFile ? tr(STR_FILE_BROWSER_SEARCH_DELETE_HINT) : tr(STR_FILE_BROWSER_SEARCH_HINT));
   }
 
   // Help text

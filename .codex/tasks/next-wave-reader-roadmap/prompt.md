@@ -9,6 +9,7 @@ Slug: `next-wave-reader-roadmap`
   - Deliver the next reader-focused wave after `ux-perf-pack`: bookmarks, reading ETA, per-book reading profiles, better OPDS download UX, a metadata-backed library surface, and the remaining high-value performance work.
   - Order the work so shared storage and cache changes land before higher-level UI features depend on them.
   - Preserve device stability on ESP32-C3 while reducing avoidable SD-card I/O and synchronous settings writes.
+  - Follow up on device findings with the next usability/performance wave: instant EPUB reading stats, an actual per-book profile editor, discoverable file-browser delete affordance, Home cover generation outside the render path, non-blocking OPDS with cancel, a real full-library index, and TXT page-buffer reuse.
 
 ## Non-Goals
 
@@ -28,6 +29,34 @@ Slug: `next-wave-reader-roadmap`
   - Use existing HAL and `GUI` surfaces rather than SDK-direct shortcuts.
   - Cache or serialized-format changes must document invalidation and versioning impact.
 - Performance or memory limits:
+  - EPUB Reading Stats currently forces a full spine walk and may create missing section caches on demand:
+    - `src/activities/reader/EpubReaderActivity.cpp:1141`
+    - `src/activities/reader/EpubReaderActivity.cpp:1182`
+  - Section cache files already persist `pageCount` in their header, so stats can avoid full page rebuilds if a lighter summary path is added:
+    - `lib/Epub/Epub/Section.cpp:61`
+    - `lib/Epub/Epub/Section.cpp:226`
+  - Reader book profile state already stores orientation, font family/size, line spacing, paragraph alignment, extra spacing, screen margin, and hyphenation, but the reader menu only exposes a one-shot toggle:
+    - `src/activities/reader/ReaderBookState.h:6`
+    - `src/activities/reader/ReaderBookState.cpp:82`
+    - `src/activities/reader/EpubReaderMenuActivity.cpp:29`
+    - `src/activities/reader/TxtReaderMenuActivity.cpp:24`
+  - File-browser delete and search actions are implemented but not surfaced in the footer UI:
+    - `src/activities/home/FileBrowserActivity.cpp:150`
+    - `src/activities/home/FileBrowserActivity.cpp:181`
+    - `src/activities/home/FileBrowserActivity.cpp:313`
+  - Home still generates missing recent-book covers from the activity render flow:
+    - `src/activities/home/HomeActivity.cpp:53`
+    - `src/activities/home/HomeActivity.cpp:247`
+  - OPDS feed fetch and download still run synchronously on the activity loop, and downloads ignore input while active:
+    - `src/activities/browser/OpdsBookBrowserActivity.cpp:79`
+    - `src/activities/browser/OpdsBookBrowserActivity.cpp:230`
+    - `src/activities/browser/OpdsBookBrowserActivity.cpp:309`
+  - Library is still backed by `RECENT_BOOKS` rather than a full SD-card index:
+    - `src/activities/home/RecentBooksActivity.cpp:18`
+    - `src/RecentBooksStore.cpp:18`
+  - TXT still allocates a new 8 KB chunk buffer on every page load:
+    - `src/activities/reader/TxtReaderActivity.cpp:18`
+    - `src/activities/reader/TxtReaderActivity.cpp:296`
   - Reader menu currently exposes chapter select, footnotes, rotation, auto-turn, percent jump, screenshot, QR, home, sync, and cache deletion, but not bookmarks or reading stats:
     - `src/activities/reader/EpubReaderMenuActivity.cpp:25`
   - Status bar currently only supports chapter page count, book percentage, and progress bar state:
@@ -80,6 +109,7 @@ Slug: `next-wave-reader-roadmap`
   - All listed features and optimizations are assigned to explicit milestones with dependency order and rationale.
   - Each milestone has acceptance criteria, local validation commands, and human follow-up checks.
   - The first implementation action is recorded so execution can begin without re-planning.
+  - The follow-up wave after initial device feedback is implemented locally and reflected in the roadmap status and validation log.
 - Demo flow or smoke path:
   - Start from `ux-perf-pack` as the completed baseline.
   - Execute milestone order from shared I/O foundation to reader features, then library UX, then isolated performance polish.

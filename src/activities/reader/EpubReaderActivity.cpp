@@ -21,6 +21,7 @@
 #include "KOReaderSyncActivity.h"
 #include "MappedInputManager.h"
 #include "QrDisplayActivity.h"
+#include "ReaderBookProfileSettingsActivity.h"
 #include "ReaderBookmarkSelectionActivity.h"
 #include "ReaderStatsActivity.h"
 #include "ReaderUtils.h"
@@ -69,6 +70,29 @@ std::string formatDurationMs(unsigned long durationMs) {
 std::string formatPageSubtitle(const int chapterIndex, const int pageNumber) {
   return std::string(tr(STR_CHAPTER_LABEL)) + " " + std::to_string(chapterIndex + 1) + "  |  " +
          std::string(tr(STR_PAGE_LABEL)) + " " + std::to_string(pageNumber + 1);
+}
+
+size_t getSpineSize(const std::shared_ptr<Epub>& epub, const int spineIndex) {
+  if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) {
+    return 0;
+  }
+
+  const size_t previousSize = (spineIndex > 0) ? epub->getCumulativeSpineItemSize(spineIndex - 1) : 0;
+  return epub->getCumulativeSpineItemSize(spineIndex) - previousSize;
+}
+
+bool tryLoadSectionPageCount(const std::shared_ptr<Epub>& epub, GfxRenderer& renderer, const int spineIndex,
+                             const uint16_t viewportWidth, const uint16_t viewportHeight, uint16_t& pageCount) {
+  Section cachedSection(epub, spineIndex, renderer);
+  if (!cachedSection.loadSectionFile(SETTINGS.getReaderFontId(), SETTINGS.getReaderLineCompression(),
+                                     SETTINGS.extraParagraphSpacing, SETTINGS.paragraphAlignment, viewportWidth,
+                                     viewportHeight, SETTINGS.hyphenationEnabled, SETTINGS.embeddedStyle,
+                                     SETTINGS.imageRendering)) {
+    return false;
+  }
+
+  pageCount = cachedSection.pageCount;
+  return true;
 }
 
 }  // namespace
@@ -375,7 +399,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       break;
     }
     case EpubReaderMenuActivity::MenuAction::TOGGLE_BOOK_PROFILE: {
-      toggleBookProfile();
+      openBookProfileSettings();
       break;
     }
     case EpubReaderMenuActivity::MenuAction::GO_TO_PERCENT: {
@@ -1088,28 +1112,53 @@ void EpubReaderActivity::openBookmarks() {
       });
 }
 
-void EpubReaderActivity::toggleBookProfile() {
-  if (readerBookState.profile.enabled) {
-    readerBookState.profile.enabled = false;
-    persistReaderState();
+void EpubReaderActivity::openBookProfileSettings() {
+  ReaderSettingsSnapshot initialSettings = readerBookState.profile.settings;
+  if (!readerBookState.profile.enabled) {
+    initialSettings.captureCurrent();
+  }
+  startActivityForResult(std::make_unique<ReaderBookProfileSettingsActivity>(
+                             renderer, mappedInput, readerBookState.profile.enabled, initialSettings),
+                         [this](const ActivityResult& result) {
+                           if (!result.isCancelled) {
+                             applyBookProfileSettings(std::get<BookProfileSettingsResult>(result.data));
+                           } else {
+                             requestUpdate();
+                           }
+                         });
+}
 
+void EpubReaderActivity::applyBookProfileSettings(const BookProfileSettingsResult& result) {
+  readerBookState.profile.enabled = result.enabled;
+  readerBookState.profile.settings.orientation = result.orientation;
+  readerBookState.profile.settings.fontFamily = result.fontFamily;
+  readerBookState.profile.settings.fontSize = result.fontSize;
+  readerBookState.profile.settings.lineSpacing = result.lineSpacing;
+  readerBookState.profile.settings.paragraphAlignment = result.paragraphAlignment;
+  readerBookState.profile.settings.extraParagraphSpacing = result.extraParagraphSpacing;
+  readerBookState.profile.settings.screenMargin = result.screenMargin;
+  readerBookState.profile.settings.hyphenationEnabled = result.hyphenationEnabled;
+  readerBookState.profile.settings.embeddedStyle = result.embeddedStyle;
+  readerBookState.profile.settings.textAntiAliasing = result.textAntiAliasing;
+  readerBookState.profile.settings.imageRendering = result.imageRendering;
+  persistReaderState();
+
+  if (readerBookState.profile.enabled) {
+    readerBookState.profile.settings.apply();
+  } else {
     restoreGlobalSettingsSnapshot();
-    {
-      RenderLock lock(*this);
-      if (section) {
-        cachedSpineIndex = currentSpineIndex;
-        cachedChapterTotalPageCount = section->pageCount;
-        nextPageNumber = section->currentPage;
-      }
-      ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
-      section.reset();
-    }
-    requestUpdate();
-    return;
   }
 
-  readerBookState.profile.captureCurrentSettings();
-  persistReaderState();
+  {
+    RenderLock lock(*this);
+    if (section) {
+      cachedSpineIndex = currentSpineIndex;
+      cachedChapterTotalPageCount = section->pageCount;
+      nextPageNumber = section->currentPage;
+    }
+    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+    section.reset();
+  }
   requestUpdate();
 }
 
@@ -1138,7 +1187,7 @@ bool EpubReaderActivity::getViewportSize(uint16_t& viewportWidth, uint16_t& view
 bool EpubReaderActivity::estimateBookPages(int& currentBookPage, int& totalBookPages) {
   currentBookPage = 0;
   totalBookPages = 0;
-  if (!epub) {
+  if (!epub || !section) {
     return false;
   }
 
@@ -1148,34 +1197,57 @@ bool EpubReaderActivity::estimateBookPages(int& currentBookPage, int& totalBookP
     return false;
   }
 
-  const Rect popupRect = GUI.drawPopup(renderer, tr(STR_CALCULATING_STATS));
   const int spineCount = epub->getSpineItemsCount();
-  for (int spineIndex = 0; spineIndex < spineCount; ++spineIndex) {
-    GUI.fillPopupProgress(renderer, popupRect, (spineIndex * 100) / std::max(1, spineCount));
+  uint64_t knownPages = 0;
+  uint64_t knownBytes = 0;
 
-    Section bookSection(epub, spineIndex, renderer);
-    if (!bookSection.loadSectionFile(SETTINGS.getReaderFontId(), SETTINGS.getReaderLineCompression(),
-                                     SETTINGS.extraParagraphSpacing, SETTINGS.paragraphAlignment, viewportWidth,
-                                     viewportHeight, SETTINGS.hyphenationEnabled, SETTINGS.embeddedStyle,
-                                     SETTINGS.imageRendering)) {
-      if (!bookSection.createSectionFile(SETTINGS.getReaderFontId(), SETTINGS.getReaderLineCompression(),
-                                         SETTINGS.extraParagraphSpacing, SETTINGS.paragraphAlignment, viewportWidth,
-                                         viewportHeight, SETTINGS.hyphenationEnabled, SETTINGS.embeddedStyle,
-                                         SETTINGS.imageRendering)) {
-        return false;
+  for (int spineIndex = 0; spineIndex < spineCount; ++spineIndex) {
+    uint16_t pageCount = 0;
+    if (spineIndex == currentSpineIndex) {
+      pageCount = section->pageCount;
+    } else if (!tryLoadSectionPageCount(epub, renderer, spineIndex, viewportWidth, viewportHeight, pageCount)) {
+      continue;
+    }
+
+    const size_t spineBytes = getSpineSize(epub, spineIndex);
+    if (pageCount > 0 && spineBytes > 0) {
+      knownPages += pageCount;
+      knownBytes += spineBytes;
+    }
+  }
+
+  if (knownPages == 0 || knownBytes == 0) {
+    return false;
+  }
+
+  for (int spineIndex = 0; spineIndex < spineCount; ++spineIndex) {
+    uint16_t pageCount = 0;
+    bool isExact = false;
+
+    if (spineIndex == currentSpineIndex) {
+      pageCount = section->pageCount;
+      isExact = true;
+    } else {
+      isExact = tryLoadSectionPageCount(epub, renderer, spineIndex, viewportWidth, viewportHeight, pageCount);
+    }
+
+    if (!isExact) {
+      const size_t spineBytes = getSpineSize(epub, spineIndex);
+      if (spineBytes == 0) {
+        pageCount = 1;
+      } else {
+        pageCount = std::max<uint16_t>(
+            1, static_cast<uint16_t>((spineBytes * knownPages + (knownBytes / 2)) / std::max<uint64_t>(1, knownBytes)));
       }
     }
 
     if (spineIndex < currentSpineIndex) {
-      currentBookPage += bookSection.pageCount;
+      currentBookPage += pageCount;
     }
-    totalBookPages += bookSection.pageCount;
+    totalBookPages += pageCount;
   }
 
-  if (section) {
-    currentBookPage += section->currentPage + 1;
-  }
-  GUI.fillPopupProgress(renderer, popupRect, 100);
+  currentBookPage += section->currentPage + 1;
   return totalBookPages > 0;
 }
 

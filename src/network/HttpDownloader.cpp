@@ -6,6 +6,7 @@
 #include <NetworkClientSecure.h>
 #include <StreamString.h>
 #include <base64.h>
+#include <freertos/task.h>
 
 #include <cstring>
 #include <memory>
@@ -15,118 +16,147 @@
 #include "util/UrlUtils.h"
 
 namespace {
-class FileWriteStream final : public Stream {
- public:
-  FileWriteStream(FsFile& file, size_t total, HttpDownloader::ProgressCallback progress)
-      : file_(file), total_(total), progress_(progress) {}
+constexpr size_t HTTP_BUFFER_SIZE = 1024;
 
-  size_t write(uint8_t byte) override { return write(&byte, 1); }
-
-  size_t write(const uint8_t* buffer, size_t size) override {
-    // Write-through stream for HTTPClient::writeToStream with progress tracking.
-    const size_t written = file_.write(buffer, size);
-    if (written != size) {
-      writeOk_ = false;
-    }
-    downloaded_ += written;
-    if (progress_ && total_ > 0) {
-      progress_.report(downloaded_, total_);
-    }
-    return written;
-  }
-
-  int available() override { return 0; }
-  int read() override { return -1; }
-  int peek() override { return -1; }
-  void flush() override { file_.flush(); }
-
-  size_t downloaded() const { return downloaded_; }
-  bool ok() const { return writeOk_; }
-
- private:
-  FsFile& file_;
-  size_t total_;
-  size_t downloaded_ = 0;
-  bool writeOk_ = true;
-  HttpDownloader::ProgressCallback progress_;
-};
-}  // namespace
-
-bool HttpDownloader::fetchUrl(const std::string& url, Stream& outContent) {
-  // Use NetworkClientSecure for HTTPS, regular NetworkClient for HTTP
-  std::unique_ptr<NetworkClient> client;
+std::unique_ptr<NetworkClient> createClientForUrl(const std::string& url) {
   if (UrlUtils::isHttpsUrl(url)) {
     auto* secureClient = new NetworkClientSecure();
     secureClient->setInsecure();
-    client.reset(secureClient);
-  } else {
-    client.reset(new NetworkClient());
+    return std::unique_ptr<NetworkClient>(secureClient);
   }
-  HTTPClient http;
 
-  LOG_DBG("HTTP", "Fetching: %s", url.c_str());
+  return std::make_unique<NetworkClient>();
+}
 
-  http.begin(*client, url.c_str());
+void applyCommonHeaders(HTTPClient& http) {
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.addHeader("User-Agent", "CrossPoint-ESP32-" CROSSPOINT_VERSION);
 
-  // Add Basic HTTP auth if credentials are configured
   if (strlen(SETTINGS.opdsUsername) > 0 && strlen(SETTINGS.opdsPassword) > 0) {
     std::string credentials = std::string(SETTINGS.opdsUsername) + ":" + SETTINGS.opdsPassword;
     String encoded = base64::encode(credentials.c_str());
     http.addHeader("Authorization", "Basic " + encoded);
   }
+}
 
-  const int httpCode = http.GET();
-  if (httpCode != HTTP_CODE_OK) {
-    LOG_ERR("HTTP", "Fetch failed: %d", httpCode);
-    http.end();
-    return false;
+HttpDownloader::DownloadError streamHttpBody(HTTPClient& http, Print& out,
+                                             const HttpDownloader::ProgressCallback progress,
+                                             const HttpDownloader::AbortCallback abort, size_t& downloaded,
+                                             size_t& contentLength) {
+  downloaded = 0;
+  const int64_t reportedLength = http.getSize();
+  contentLength = reportedLength > 0 ? static_cast<size_t>(reportedLength) : 0;
+  uint8_t buffer[HTTP_BUFFER_SIZE];
+  NetworkClient* stream = http.getStreamPtr();
+
+  while (http.connected() || stream->available()) {
+    if (abort.shouldAbort()) {
+      return HttpDownloader::ABORTED;
+    }
+
+    const size_t available = stream->available();
+    if (available == 0) {
+      vTaskDelay(1);
+      continue;
+    }
+
+    size_t toRead = std::min(available, sizeof(buffer));
+    if (contentLength > 0) {
+      const size_t remaining = contentLength - downloaded;
+      if (remaining == 0) {
+        break;
+      }
+      toRead = std::min(toRead, remaining);
+    }
+
+    const int readCount = stream->readBytes(buffer, toRead);
+    if (readCount <= 0) {
+      vTaskDelay(1);
+      continue;
+    }
+
+    const size_t written = out.write(buffer, static_cast<size_t>(readCount));
+    if (written != static_cast<size_t>(readCount)) {
+      return HttpDownloader::FILE_ERROR;
+    }
+
+    downloaded += written;
+    if (progress) {
+      progress.report(downloaded, contentLength);
+    }
+
+    if (contentLength > 0 && downloaded >= contentLength) {
+      break;
+    }
   }
 
-  http.writeToStream(&outContent);
+  if (abort.shouldAbort()) {
+    return HttpDownloader::ABORTED;
+  }
 
-  http.end();
+  if (contentLength > 0 && downloaded != contentLength) {
+    return HttpDownloader::HTTP_ERROR;
+  }
 
-  LOG_DBG("HTTP", "Fetch success");
-  return true;
+  if (contentLength == 0 && downloaded == 0) {
+    return HttpDownloader::HTTP_ERROR;
+  }
+
+  return HttpDownloader::OK;
+}
+}  // namespace
+
+bool HttpDownloader::fetchUrl(const std::string& url, Stream& outContent) {
+  return fetchUrlToStream(url, outContent) == OK;
 }
 
 bool HttpDownloader::fetchUrl(const std::string& url, std::string& outContent) {
   StreamString stream;
-  if (!fetchUrl(url, stream)) {
+  if (fetchUrlToStream(url, stream) != OK) {
     return false;
   }
   outContent = stream.c_str();
   return true;
 }
 
-HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& url, const std::string& destPath,
-                                                             ProgressCallback progress) {
-  // Use NetworkClientSecure for HTTPS, regular NetworkClient for HTTP
-  std::unique_ptr<NetworkClient> client;
-  if (UrlUtils::isHttpsUrl(url)) {
-    auto* secureClient = new NetworkClientSecure();
-    secureClient->setInsecure();
-    client.reset(secureClient);
-  } else {
-    client.reset(new NetworkClient());
+HttpDownloader::DownloadError HttpDownloader::fetchUrlToStream(const std::string& url, Stream& outContent,
+                                                               AbortCallback abort) {
+  auto client = createClientForUrl(url);
+  HTTPClient http;
+
+  LOG_DBG("HTTP", "Fetching: %s", url.c_str());
+
+  http.begin(*client, url.c_str());
+  applyCommonHeaders(http);
+
+  const int httpCode = http.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    LOG_ERR("HTTP", "Fetch failed: %d", httpCode);
+    http.end();
+    return HTTP_ERROR;
   }
+
+  size_t downloaded = 0;
+  size_t contentLength = 0;
+  const DownloadError result = streamHttpBody(http, outContent, ProgressCallback(), abort, downloaded, contentLength);
+  http.end();
+
+  if (result == OK) {
+    LOG_DBG("HTTP", "Fetch success: %zu bytes", downloaded);
+  }
+  return result;
+}
+
+HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& url, const std::string& destPath,
+                                                             ProgressCallback progress, AbortCallback abort) {
+  auto client = createClientForUrl(url);
   HTTPClient http;
 
   LOG_DBG("HTTP", "Downloading: %s", url.c_str());
   LOG_DBG("HTTP", "Destination: %s", destPath.c_str());
 
   http.begin(*client, url.c_str());
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.addHeader("User-Agent", "CrossPoint-ESP32-" CROSSPOINT_VERSION);
-
-  // Add Basic HTTP auth if credentials are configured
-  if (strlen(SETTINGS.opdsUsername) > 0 && strlen(SETTINGS.opdsPassword) > 0) {
-    std::string credentials = std::string(SETTINGS.opdsUsername) + ":" + SETTINGS.opdsPassword;
-    String encoded = base64::encode(credentials.c_str());
-    http.addHeader("Authorization", "Basic " + encoded);
-  }
+  applyCommonHeaders(http);
 
   const int httpCode = http.GET();
   if (httpCode != HTTP_CODE_OK) {
@@ -156,28 +186,22 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
     return FILE_ERROR;
   }
 
-  // Let HTTPClient handle chunked decoding and stream body bytes into the file.
-  FileWriteStream fileStream(file, contentLength, progress);
-  const int writeResult = http.writeToStream(&fileStream);
-
+  size_t downloaded = 0;
+  size_t streamedContentLength = 0;
+  const DownloadError streamResult = streamHttpBody(http, file, progress, abort, downloaded, streamedContentLength);
   file.close();
   http.end();
 
-  if (writeResult < 0) {
-    LOG_ERR("HTTP", "writeToStream error: %d", writeResult);
+  if (streamResult == ABORTED) {
     Storage.remove(tempPath.c_str());
-    return HTTP_ERROR;
+    return ABORTED;
+  }
+  if (streamResult != OK) {
+    Storage.remove(tempPath.c_str());
+    return streamResult;
   }
 
-  const size_t downloaded = fileStream.downloaded();
   LOG_DBG("HTTP", "Downloaded %zu bytes", downloaded);
-
-  // Guard against partial writes even if HTTPClient completes.
-  if (!fileStream.ok()) {
-    LOG_ERR("HTTP", "Write failed during download");
-    Storage.remove(tempPath.c_str());
-    return FILE_ERROR;
-  }
 
   if (contentLength == 0 && downloaded == 0) {
     LOG_ERR("HTTP", "Download failed: no data received");

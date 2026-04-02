@@ -64,7 +64,8 @@ class EpubReaderActivity final : public Activity {
   bool persistReaderState() const;
   void applyBookProfileIfNeeded();
   void restoreGlobalSettingsSnapshot();
-  void toggleBookProfile();
+  void openBookProfileSettings();
+  void applyBookProfileSettings(const BookProfileSettingsResult& result);
   void captureBookmark();
   void openBookmarks();
   void showReadingStats();

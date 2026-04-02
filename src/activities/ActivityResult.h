@@ -55,8 +55,24 @@ struct BookmarkJumpResult {
   int page = 0;
 };
 
-using ResultVariant = std::variant<std::monostate, WifiResult, KeyboardResult, MenuResult, ChapterResult, PercentResult,
-                                   PageResult, SyncResult, NetworkModeResult, FootnoteResult, BookmarkJumpResult>;
+struct BookProfileSettingsResult {
+  bool enabled = false;
+  uint8_t orientation = 0;
+  uint8_t fontFamily = 0;
+  uint8_t fontSize = 0;
+  uint8_t lineSpacing = 0;
+  uint8_t paragraphAlignment = 0;
+  uint8_t extraParagraphSpacing = 0;
+  uint8_t screenMargin = 0;
+  uint8_t hyphenationEnabled = 0;
+  uint8_t embeddedStyle = 0;
+  uint8_t textAntiAliasing = 0;
+  uint8_t imageRendering = 0;
+};
+
+using ResultVariant =
+    std::variant<std::monostate, WifiResult, KeyboardResult, MenuResult, ChapterResult, PercentResult, PageResult,
+                 SyncResult, NetworkModeResult, FootnoteResult, BookmarkJumpResult, BookProfileSettingsResult>;
 
 struct ActivityResult {
   bool isCancelled = false;

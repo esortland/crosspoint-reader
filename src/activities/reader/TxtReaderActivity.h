@@ -22,6 +22,7 @@ class TxtReaderActivity final : public Activity {
   int linesPerPage = 0;
   int viewportWidth = 0;
   bool initialized = false;
+  uint8_t* pageReadBuffer = nullptr;
   ReaderProgressDebouncer progressDebouncer;
 
   // Cached settings for cache validation (different fonts/margins require re-indexing)
@@ -55,7 +56,8 @@ class TxtReaderActivity final : public Activity {
   void applyBookProfileIfNeeded();
   void restoreGlobalSettingsSnapshot();
   void recordManualPageTurn();
-  void toggleBookProfile();
+  void openBookProfileSettings();
+  void applyBookProfileSettings(const BookProfileSettingsResult& result);
   void captureBookmark();
   void openBookmarks();
   void showReadingStats();

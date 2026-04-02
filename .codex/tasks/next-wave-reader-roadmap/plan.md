@@ -98,6 +98,13 @@ Slug: `next-wave-reader-roadmap`
   - Implementation diverged from the initial architecture note by storing bookmarks and per-book profiles in `/.crosspoint/reader_state/` instead of inside EPUB/TXT cache folders, because cache deletion should not wipe reader state.
   - The library milestone was satisfied with a metadata-backed surface built on the expanded `RecentBooksStore` rather than a full recursive SD metadata index, to keep RAM and blocking I/O risk bounded in this pass.
   - In-book search was removed after implementation at user request, so Milestone 4 now covers ETA only.
+  - A follow-up wave was added after device feedback and is now implemented locally on top of the baseline roadmap in this order:
+    1. File-browser delete affordance and TXT page-buffer reuse.
+    2. EPUB reading-stats cache/estimation so stats no longer trigger missing-section builds.
+    3. Per-book profile editor shared by EPUB and TXT.
+    4. Home recent-cover generation moved out of the render path.
+    5. OPDS worker-driven fetch/download plus cancel support.
+    6. Full-library index backed by recursive SD-card scanning rather than recents only.
 
 ## Architecture Notes
 

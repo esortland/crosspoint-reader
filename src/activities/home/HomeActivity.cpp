@@ -203,6 +203,11 @@ void HomeActivity::loop() {
       onSettingsOpen();
     }
   }
+
+  if (firstRenderDone && !recentsLoaded && !recentsLoading) {
+    const auto& metrics = UITheme::getInstance().getMetrics();
+    loadNextRecentCover(metrics.homeCoverHeight);
+  }
 }
 
 void HomeActivity::render(RenderLock&&) {
@@ -247,8 +252,6 @@ void HomeActivity::render(RenderLock&&) {
   if (!firstRenderDone) {
     firstRenderDone = true;
     requestUpdate();
-  } else if (!recentsLoaded && !recentsLoading) {
-    loadNextRecentCover(metrics.homeCoverHeight);
   }
 }
 

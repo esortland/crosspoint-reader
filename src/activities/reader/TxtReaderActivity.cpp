@@ -12,6 +12,7 @@
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
+#include "ReaderBookProfileSettingsActivity.h"
 #include "ReaderBookmarkSelectionActivity.h"
 #include "ReaderStatsActivity.h"
 #include "ReaderUtils.h"
@@ -80,6 +81,14 @@ void TxtReaderActivity::onEnter() {
     return;
   }
 
+  // Reuse one 8 KB page buffer for the activity lifetime to avoid heap churn
+  // from per-page malloc/free in the hot read path.
+  pageReadBuffer = static_cast<uint8_t*>(malloc(CHUNK_SIZE + 1));
+  if (!pageReadBuffer) {
+    LOG_ERR("TRS", "Failed to allocate page buffer: %zu bytes", CHUNK_SIZE + 1);
+    return;
+  }
+
   globalSettingsSnapshot.captureCurrent();
   hasGlobalSettingsSnapshot = true;
 
@@ -114,6 +123,10 @@ void TxtReaderActivity::onExit() {
   APP_STATE.readerActivityLoadCount = 0;
   APP_STATE.saveToFile();
   txt.reset();
+  if (pageReadBuffer) {
+    free(pageReadBuffer);
+    pageReadBuffer = nullptr;
+  }
   restoreGlobalSettingsSnapshot();
 }
 
@@ -294,18 +307,16 @@ bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>
   }
 
   // Read a chunk from file
+  if (!pageReadBuffer) {
+    LOG_ERR("TRS", "Page buffer unavailable");
+    return false;
+  }
   size_t chunkSize = std::min(CHUNK_SIZE, fileSize - offset);
-  auto* buffer = static_cast<uint8_t*>(malloc(chunkSize + 1));
-  if (!buffer) {
-    LOG_ERR("TRS", "Failed to allocate %zu bytes", chunkSize);
-    return false;
-  }
 
-  if (!txt->readContent(buffer, offset, chunkSize)) {
-    free(buffer);
+  if (!txt->readContent(pageReadBuffer, offset, chunkSize)) {
     return false;
   }
-  buffer[chunkSize] = '\0';
+  pageReadBuffer[chunkSize] = '\0';
 
   // Parse lines from buffer
   size_t pos = 0;
@@ -313,7 +324,7 @@ bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>
   while (pos < chunkSize && static_cast<int>(outLines.size()) < linesPerPage) {
     // Find end of line
     size_t lineEnd = pos;
-    while (lineEnd < chunkSize && buffer[lineEnd] != '\n') {
+    while (lineEnd < chunkSize && pageReadBuffer[lineEnd] != '\n') {
       lineEnd++;
     }
 
@@ -329,11 +340,11 @@ bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>
     size_t lineContentLen = lineEnd - pos;
 
     // Check for carriage return
-    bool hasCR = (lineContentLen > 0 && buffer[pos + lineContentLen - 1] == '\r');
+    bool hasCR = (lineContentLen > 0 && pageReadBuffer[pos + lineContentLen - 1] == '\r');
     size_t displayLen = hasCR ? lineContentLen - 1 : lineContentLen;
 
     // Extract line content for display (without CR/LF)
-    std::string line(reinterpret_cast<char*>(buffer + pos), displayLen);
+    std::string line(reinterpret_cast<char*>(pageReadBuffer + pos), displayLen);
     std::string measuredText;
     measuredText.reserve(displayLen);
 
@@ -415,8 +426,6 @@ bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>
   if (nextOffset > fileSize) {
     nextOffset = fileSize;
   }
-
-  free(buffer);
 
   return !outLines.empty();
 }
@@ -670,19 +679,45 @@ void TxtReaderActivity::openBookmarks() {
       });
 }
 
-void TxtReaderActivity::toggleBookProfile() {
+void TxtReaderActivity::openBookProfileSettings() {
+  ReaderSettingsSnapshot initialSettings = readerBookState.profile.settings;
+  if (!readerBookState.profile.enabled) {
+    initialSettings.captureCurrent();
+  }
+  startActivityForResult(std::make_unique<ReaderBookProfileSettingsActivity>(
+                             renderer, mappedInput, readerBookState.profile.enabled, initialSettings),
+                         [this](const ActivityResult& result) {
+                           if (!result.isCancelled) {
+                             applyBookProfileSettings(std::get<BookProfileSettingsResult>(result.data));
+                           } else {
+                             requestUpdate();
+                           }
+                         });
+}
+
+void TxtReaderActivity::applyBookProfileSettings(const BookProfileSettingsResult& result) {
+  readerBookState.profile.enabled = result.enabled;
+  readerBookState.profile.settings.orientation = result.orientation;
+  readerBookState.profile.settings.fontFamily = result.fontFamily;
+  readerBookState.profile.settings.fontSize = result.fontSize;
+  readerBookState.profile.settings.lineSpacing = result.lineSpacing;
+  readerBookState.profile.settings.paragraphAlignment = result.paragraphAlignment;
+  readerBookState.profile.settings.extraParagraphSpacing = result.extraParagraphSpacing;
+  readerBookState.profile.settings.screenMargin = result.screenMargin;
+  readerBookState.profile.settings.hyphenationEnabled = result.hyphenationEnabled;
+  readerBookState.profile.settings.embeddedStyle = result.embeddedStyle;
+  readerBookState.profile.settings.textAntiAliasing = result.textAntiAliasing;
+  readerBookState.profile.settings.imageRendering = result.imageRendering;
+  persistReaderState();
+
   if (readerBookState.profile.enabled) {
-    readerBookState.profile.enabled = false;
-    persistReaderState();
+    readerBookState.profile.settings.apply();
+  } else {
     restoreGlobalSettingsSnapshot();
-    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
-    initialized = false;
-    requestUpdate();
-    return;
   }
 
-  readerBookState.profile.captureCurrentSettings();
-  persistReaderState();
+  ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+  initialized = false;
   requestUpdate();
 }
 
@@ -721,7 +756,7 @@ void TxtReaderActivity::onReaderMenuConfirm(const int actionValue) {
       showReadingStats();
       break;
     case TxtReaderMenuActivity::MenuAction::TOGGLE_BOOK_PROFILE:
-      toggleBookProfile();
+      openBookProfileSettings();
       break;
     case TxtReaderMenuActivity::MenuAction::GO_HOME:
       onGoHome();

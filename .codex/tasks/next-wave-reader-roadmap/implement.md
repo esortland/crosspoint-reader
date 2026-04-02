@@ -25,15 +25,23 @@ Slug: `next-wave-reader-roadmap`
 
 - Status:
   - Milestones 1-6 are implemented locally and validated with `pio run`, `pio check`, and the current host-side tests/benchmarks.
+  - The follow-up usability/performance wave is also implemented locally and validated.
 - Current focus:
-  - Hardware-only verification and any follow-up repair from device findings.
+  - Hardware verification of the follow-up wave:
+    - file-browser delete hint discoverability
+    - TXT page-turn stability after buffer reuse
+    - instant-feeling EPUB stats on partially cached books
+    - in-reader per-book profile editing and persistence
+    - Home first paint before deferred cover generation
+    - OPDS fetch/download cancel and open-after-download behavior
+    - full-library SD scan/index stability and scan time
 - Next files or flows to inspect:
-  - `src/activities/reader/EpubReaderActivity.cpp` and `src/activities/reader/TxtReaderActivity.cpp` on device for bookmark/profile/stats behavior.
-  - `src/activities/browser/OpdsBookBrowserActivity.cpp` on device for download collision handling and open-after-download flow.
-  - `src/activities/reader/XtcReaderActivity.cpp` on device for portrait fast-path correctness and heap headroom.
+  - On-device EPUB/TXT reader flows with `src/activities/reader/EpubReaderActivity.cpp`, `src/activities/reader/TxtReaderActivity.cpp`, and `src/activities/reader/ReaderBookProfileSettingsActivity.cpp`.
+  - Home/library/browser flows with `src/activities/home/HomeActivity.cpp`, `src/activities/home/FileBrowserActivity.cpp`, `src/activities/home/RecentBooksActivity.cpp`, and `src/LibraryIndexStore.cpp`.
+  - OPDS networking flows with `src/activities/browser/OpdsBookBrowserActivity.cpp` and `src/network/HttpDownloader.cpp`.
 - First follow-up questions to answer:
-  - Is the whole-profile toggle understandable enough, or does the device UI need per-setting local controls?
-  - Is the metadata-backed library surface sufficient, or is a full recursive SD metadata index still worth the cost?
+  - Does the EPUB stats estimation stay acceptably accurate on image-heavy or lightly cached books?
+  - Is recursive library scan time and memory acceptable on the user’s actual SD-card size?
 
 ## Resource Risks To Track
 

@@ -23,6 +23,8 @@ constexpr int PAGE_ITEMS = 23;
 void OpdsBookBrowserActivity::onEnter() {
   Activity::onEnter();
 
+  workerMutex = xSemaphoreCreateMutex();
+
   state = BrowserState::CHECK_WIFI;
   entries.clear();
   navigationHistory.clear();
@@ -37,6 +39,15 @@ void OpdsBookBrowserActivity::onEnter() {
 }
 
 void OpdsBookBrowserActivity::onExit() {
+  cancelWorker();
+  if (workerTaskHandle) {
+    vTaskDelete(workerTaskHandle);
+    workerTaskHandle = nullptr;
+  }
+  if (workerMutex) {
+    vSemaphoreDelete(workerMutex);
+    workerMutex = nullptr;
+  }
   Activity::onExit();
 
   // Turn off WiFi when exiting
@@ -47,6 +58,8 @@ void OpdsBookBrowserActivity::onExit() {
 }
 
 void OpdsBookBrowserActivity::loop() {
+  consumeWorkerResult();
+
   // Handle WiFi selection subactivity
   if (state == BrowserState::WIFI_SELECTION) {
     // Should already handled by the WifiSelectionActivity
@@ -63,7 +76,7 @@ void OpdsBookBrowserActivity::loop() {
         state = BrowserState::LOADING;
         statusMessage = tr(STR_LOADING);
         requestUpdate();
-        fetchFeed(currentPath);
+        beginFetch(currentPath);
       } else {
         // WiFi not connected - launch WiFi selection
         LOG_DBG("OPDS", "Retry: WiFi not connected, launching selection");
@@ -86,13 +99,21 @@ void OpdsBookBrowserActivity::loop() {
   // Handle loading state - only Back works
   if (state == BrowserState::LOADING) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-      navigateBack();
+      if (workerTaskHandle) {
+        pendingNavigateBack = true;
+        cancelWorker();
+      } else {
+        navigateBack();
+      }
     }
     return;
   }
 
-  // Handle downloading state - no input allowed
+  // Handle downloading state - Back cancels
   if (state == BrowserState::DOWNLOADING) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      cancelWorker();
+    }
     return;
   }
 
@@ -102,7 +123,7 @@ void OpdsBookBrowserActivity::loop() {
       if (!entries.empty()) {
         const auto& entry = entries[selectorIndex];
         if (entry.type == OpdsEntryType::BOOK) {
-          downloadBook(entry);
+          beginDownload(entry);
         } else {
           navigateToEntry(entry);
         }
@@ -182,6 +203,8 @@ void OpdsBookBrowserActivity::render(RenderLock&&) {
       const int barY = pageHeight / 2 + 20;
       GUI.drawProgressBar(renderer, Rect{barX, barY, barWidth, barHeight}, downloadProgress, downloadTotal);
     }
+    const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), "", "", "");
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
     renderer.displayBuffer();
     return;
   }
@@ -227,7 +250,7 @@ void OpdsBookBrowserActivity::render(RenderLock&&) {
   renderer.displayBuffer();
 }
 
-void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
+void OpdsBookBrowserActivity::beginFetch(const std::string& path) {
   const char* serverUrl = SETTINGS.opdsServerUrl;
   if (strlen(serverUrl) == 0) {
     state = BrowserState::ERROR;
@@ -237,40 +260,11 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   }
 
   std::string url = UrlUtils::buildUrl(serverUrl, path);
-  LOG_DBG("OPDS", "Fetching: %s", url.c_str());
-
-  OpdsParser parser;
-
-  {
-    OpdsParserStream stream{parser};
-    if (!HttpDownloader::fetchUrl(url, stream)) {
-      state = BrowserState::ERROR;
-      errorMessage = tr(STR_FETCH_FEED_FAILED);
-      requestUpdate();
-      return;
-    }
-  }
-
-  if (!parser) {
-    state = BrowserState::ERROR;
-    errorMessage = tr(STR_PARSE_FEED_FAILED);
-    requestUpdate();
-    return;
-  }
-
-  entries = std::move(parser).getEntries();
-  LOG_DBG("OPDS", "Found %d entries", entries.size());
+  entries.clear();
   selectorIndex = 0;
-
-  if (entries.empty()) {
-    state = BrowserState::ERROR;
-    errorMessage = tr(STR_NO_ENTRIES);
-    requestUpdate();
-    return;
-  }
-
-  state = BrowserState::BROWSING;
-  requestUpdate();
+  state = BrowserState::LOADING;
+  statusMessage = tr(STR_LOADING);
+  launchWorker(WorkerMode::FETCH, url);
 }
 
 void OpdsBookBrowserActivity::navigateToEntry(const OpdsEntry& entry) {
@@ -284,7 +278,7 @@ void OpdsBookBrowserActivity::navigateToEntry(const OpdsEntry& entry) {
   selectorIndex = 0;
   requestUpdate(true);  // Force update to show loading state immediately before fetch
 
-  fetchFeed(currentPath);
+  beginFetch(currentPath);
 }
 
 void OpdsBookBrowserActivity::navigateBack() {
@@ -295,18 +289,11 @@ void OpdsBookBrowserActivity::navigateBack() {
     // Go back to previous catalog
     currentPath = navigationHistory.back();
     navigationHistory.pop_back();
-
-    state = BrowserState::LOADING;
-    statusMessage = tr(STR_LOADING);
-    entries.clear();
-    selectorIndex = 0;
-    requestUpdate();
-
-    fetchFeed(currentPath);
+    beginFetch(currentPath);
   }
 }
 
-void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
+void OpdsBookBrowserActivity::beginDownload(const OpdsEntry& book) {
   state = BrowserState::DOWNLOADING;
   statusMessage = book.title;
   downloadProgress = 0;
@@ -318,29 +305,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
   const std::string filename = buildDownloadPath(book);
 
   LOG_DBG("OPDS", "Downloading: %s -> %s", downloadUrl.c_str(), filename.c_str());
-
-  const HttpDownloader::ProgressCallback progressCallback(this,
-                                                          [](void* ctx, const size_t downloaded, const size_t total) {
-                                                            auto* activity = static_cast<OpdsBookBrowserActivity*>(ctx);
-                                                            activity->downloadProgress = downloaded;
-                                                            activity->downloadTotal = total;
-                                                            activity->requestUpdate(true);
-                                                          });
-  const auto result = HttpDownloader::downloadToFile(downloadUrl, filename, progressCallback);
-
-  if (result == HttpDownloader::OK) {
-    LOG_DBG("OPDS", "Download complete: %s", filename.c_str());
-
-    // Invalidate any existing cache for this file to prevent stale metadata issues
-    Epub epub(filename, "/.crosspoint");
-    epub.clearCache();
-    LOG_DBG("OPDS", "Cleared cache for: %s", filename.c_str());
-    activityManager.goToReader(filename);
-  } else {
-    state = BrowserState::ERROR;
-    errorMessage = tr(STR_DOWNLOAD_FAILED);
-    requestUpdate();
-  }
+  launchWorker(WorkerMode::DOWNLOAD, downloadUrl, filename);
 }
 
 std::string OpdsBookBrowserActivity::buildDownloadPath(const OpdsEntry& book) const {
@@ -378,7 +343,7 @@ void OpdsBookBrowserActivity::checkAndConnectWifi() {
     state = BrowserState::LOADING;
     statusMessage = tr(STR_LOADING);
     requestUpdate();
-    fetchFeed(currentPath);
+    beginFetch(currentPath);
     return;
   }
 
@@ -400,7 +365,7 @@ void OpdsBookBrowserActivity::onWifiSelectionComplete(const bool connected) {
     state = BrowserState::LOADING;
     statusMessage = tr(STR_LOADING);
     requestUpdate(true);  // Force update to show loading state immediately before fetch
-    fetchFeed(currentPath);
+    beginFetch(currentPath);
   } else {
     LOG_DBG("OPDS", "WiFi selection cancelled/failed");
     // Force disconnect to ensure clean state for next retry
@@ -411,4 +376,160 @@ void OpdsBookBrowserActivity::onWifiSelectionComplete(const bool connected) {
     errorMessage = tr(STR_WIFI_CONN_FAILED);
     requestUpdate();
   }
+}
+
+void OpdsBookBrowserActivity::launchWorker(const WorkerMode mode, const std::string& url, const std::string& destPath) {
+  if (workerTaskHandle) {
+    cancelWorker();
+  }
+
+  workerMode = mode;
+  workerUrl = url;
+  workerDestPath = destPath;
+  cancelRequested = false;
+  pendingNavigateBack = false;
+  pendingEntries.clear();
+  pendingCompletedPath.clear();
+  pendingErrorMessage.clear();
+  pendingResultReady = false;
+
+  if (xTaskCreate(&workerTaskTrampoline, mode == WorkerMode::FETCH ? "OpdsFetch" : "OpdsDownload",
+                  4096,  // Network/HTTP worker task stack
+                  this, 1, &workerTaskHandle) != pdPASS) {
+    workerTaskHandle = nullptr;
+    state = BrowserState::ERROR;
+    errorMessage = (mode == WorkerMode::FETCH) ? tr(STR_FETCH_FEED_FAILED) : tr(STR_DOWNLOAD_FAILED);
+    requestUpdate();
+  }
+}
+
+void OpdsBookBrowserActivity::cancelWorker() { cancelRequested = true; }
+
+void OpdsBookBrowserActivity::consumeWorkerResult() {
+  if (!pendingResultReady || !workerMutex) {
+    return;
+  }
+
+  xSemaphoreTake(workerMutex, portMAX_DELAY);
+  const BrowserState nextState = pendingState;
+  std::vector<OpdsEntry> nextEntries = std::move(pendingEntries);
+  std::string completedPath = std::move(pendingCompletedPath);
+  std::string nextError = std::move(pendingErrorMessage);
+  pendingEntries.clear();
+  pendingCompletedPath.clear();
+  pendingErrorMessage.clear();
+  pendingResultReady = false;
+  xSemaphoreGive(workerMutex);
+
+  if (nextState == BrowserState::BROWSING) {
+    if (!completedPath.empty()) {
+      pendingCompletedPath = std::move(completedPath);
+      handleDownloadComplete();
+      return;
+    }
+
+    if (workerMode == WorkerMode::DOWNLOAD) {
+      state = BrowserState::BROWSING;
+      requestUpdate();
+      return;
+    }
+
+    if (pendingNavigateBack) {
+      pendingNavigateBack = false;
+      navigateBack();
+      return;
+    }
+
+    entries = std::move(nextEntries);
+    selectorIndex = 0;
+    state = BrowserState::BROWSING;
+    requestUpdate();
+    return;
+  }
+
+  state = BrowserState::ERROR;
+  errorMessage = std::move(nextError);
+  requestUpdate();
+}
+
+void OpdsBookBrowserActivity::handleDownloadComplete() {
+  const std::string filename = std::move(pendingCompletedPath);
+  pendingCompletedPath.clear();
+  if (filename.empty()) {
+    return;
+  }
+
+  LOG_DBG("OPDS", "Download complete: %s", filename.c_str());
+  Epub epub(filename, "/.crosspoint");
+  epub.clearCache();
+  LOG_DBG("OPDS", "Cleared cache for: %s", filename.c_str());
+  activityManager.goToReader(filename);
+}
+
+void OpdsBookBrowserActivity::workerTaskTrampoline(void* ctx) {
+  auto* activity = static_cast<OpdsBookBrowserActivity*>(ctx);
+
+  const std::string url = activity->workerUrl;
+  const std::string destPath = activity->workerDestPath;
+  const WorkerMode mode = activity->workerMode;
+  HttpDownloader::AbortCallback abortCallback{
+      activity, [](void* abortCtx) { return static_cast<OpdsBookBrowserActivity*>(abortCtx)->cancelRequested; }};
+
+  BrowserState nextState = BrowserState::ERROR;
+  std::vector<OpdsEntry> fetchedEntries;
+  std::string completedPath;
+  std::string nextError = tr(STR_DOWNLOAD_FAILED);
+
+  if (mode == WorkerMode::FETCH) {
+    OpdsParser parser;
+    OpdsParserStream stream{parser};
+    const auto result = HttpDownloader::fetchUrlToStream(url, stream, abortCallback);
+    if (result == HttpDownloader::OK) {
+      if (parser) {
+        fetchedEntries = std::move(parser).getEntries();
+        if (!fetchedEntries.empty()) {
+          nextState = BrowserState::BROWSING;
+        } else {
+          nextError = tr(STR_NO_ENTRIES);
+        }
+      } else {
+        nextError = tr(STR_PARSE_FEED_FAILED);
+      }
+    } else if (result == HttpDownloader::ABORTED) {
+      nextState = BrowserState::BROWSING;
+    } else {
+      nextError = tr(STR_FETCH_FEED_FAILED);
+    }
+  } else {
+    HttpDownloader::ProgressCallback progressCallback(
+        activity, [](void* progressCtx, const size_t downloaded, const size_t total) {
+          auto* opds = static_cast<OpdsBookBrowserActivity*>(progressCtx);
+          opds->downloadProgress = downloaded;
+          opds->downloadTotal = total;
+          opds->requestUpdate(true);
+        });
+    const auto result = HttpDownloader::downloadToFile(url, destPath, progressCallback, abortCallback);
+    if (result == HttpDownloader::OK) {
+      nextState = BrowserState::BROWSING;
+      completedPath = destPath;
+    } else if (result == HttpDownloader::ABORTED) {
+      nextState = BrowserState::BROWSING;
+    } else {
+      nextError = tr(STR_DOWNLOAD_FAILED);
+    }
+  }
+
+  if (activity->workerMutex) {
+    xSemaphoreTake(activity->workerMutex, portMAX_DELAY);
+    activity->pendingState = nextState;
+    activity->pendingEntries = std::move(fetchedEntries);
+    activity->pendingCompletedPath = std::move(completedPath);
+    activity->pendingErrorMessage = std::move(nextError);
+    activity->pendingResultReady = true;
+    xSemaphoreGive(activity->workerMutex);
+  }
+
+  activity->workerTaskHandle = nullptr;
+  activity->requestUpdate(true);
+  vTaskDelete(nullptr);
 }
