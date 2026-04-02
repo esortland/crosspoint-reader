@@ -4,6 +4,8 @@
 #include <Epub/Section.h>
 
 #include "EpubReaderMenuActivity.h"
+#include "ReaderBookState.h"
+#include "ReaderProgressDebouncer.h"
 #include "activities/Activity.h"
 
 class EpubReaderActivity final : public Activity {
@@ -37,18 +39,39 @@ class EpubReaderActivity final : public Activity {
   static constexpr int MAX_FOOTNOTE_DEPTH = 3;
   SavedPosition savedPositions[MAX_FOOTNOTE_DEPTH] = {};
   int footnoteDepth = 0;
+  ReaderProgressDebouncer progressDebouncer;
+  ReaderBookState readerBookState;
+  ReaderSettingsSnapshot globalSettingsSnapshot = {};
+  bool hasGlobalSettingsSnapshot = false;
+  unsigned long lastManualPageTurnAt = 0UL;
+  float averageManualPageTurnMs = 0.0f;
+  uint16_t manualPageTurnSamples = 0;
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft);
   void renderStatusBar() const;
   void silentIndexNextChapterIfNeeded(uint16_t viewportWidth, uint16_t viewportHeight);
-  void saveProgress(int spineIndex, int currentPage, int pageCount);
+  bool saveProgress(int spineIndex, int currentPage, int pageCount);
+  bool persistProgressIfNeeded(const ReaderProgressSnapshot& snapshot, bool force = false);
+  ReaderProgressSnapshot currentProgressSnapshot() const;
   // Jump to a percentage of the book (0-100), mapping it to spine and page.
   void jumpToPercent(int percent);
   void onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction action);
   void applyOrientation(uint8_t orientation);
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);
   void pageTurn(bool isForwardTurn);
+  void recordManualPageTurn();
+  bool persistReaderState() const;
+  void applyBookProfileIfNeeded();
+  void restoreGlobalSettingsSnapshot();
+  void toggleBookProfile();
+  void captureBookmark();
+  void openBookmarks();
+  void showReadingStats();
+  std::string getCurrentChapterTitle() const;
+  std::string buildBookmarkLabel() const;
+  bool getViewportSize(uint16_t& viewportWidth, uint16_t& viewportHeight) const;
+  bool estimateBookPages(int& currentBookPage, int& totalBookPages);
 
   // Footnote navigation
   void navigateToHref(const std::string& href, bool savePosition = false);

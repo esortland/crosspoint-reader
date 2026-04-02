@@ -19,6 +19,7 @@ constexpr int NUM_HEADER_TAGS = sizeof(HEADER_TAGS) / sizeof(HEADER_TAGS[0]);
 // Minimum file size (in bytes) to show indexing popup - smaller chapters don't benefit from it
 constexpr size_t MIN_SIZE_FOR_POPUP = 10 * 1024;  // 10KB
 constexpr size_t PARSE_BUFFER_SIZE = 1024;
+constexpr size_t PROGRESS_REPORT_STEP = 4 * 1024;
 
 const char* BLOCK_TAGS[] = {"p", "li", "div", "br", "blockquote"};
 constexpr int NUM_BLOCK_TAGS = sizeof(BLOCK_TAGS) / sizeof(BLOCK_TAGS[0]);
@@ -74,6 +75,111 @@ bool isHeaderOrBlock(const char* name) {
 
 bool isTableStructuralTag(const char* name) {
   return strcmp(name, "table") == 0 || strcmp(name, "tr") == 0 || strcmp(name, "td") == 0 || strcmp(name, "th") == 0;
+}
+
+bool ChapterHtmlSlimParser::beginParse(const size_t totalBytes) {
+  cleanupParser();
+  inputSize = totalBytes;
+  processedBytes = 0;
+  lastReportedBytes = 0;
+  parserFailed = false;
+  parser = XML_ParserCreate(nullptr);
+  if (!parser) {
+    LOG_ERR("EHP", "Couldn't allocate memory for parser");
+    return false;
+  }
+
+  // Handle HTML entities (like &nbsp;) that aren't in XML spec or DTD.
+  XML_SetDefaultHandlerExpand(parser, defaultHandlerExpand);
+  XML_SetUserData(parser, this);
+  XML_SetElementHandler(parser, startElement, endElement);
+  XML_SetCharacterDataHandler(parser, characterData);
+  reportProgress(true);
+  return true;
+}
+
+void ChapterHtmlSlimParser::cleanupParser() {
+  if (!parser) {
+    return;
+  }
+
+  XML_StopParser(parser, XML_FALSE);
+  XML_SetElementHandler(parser, nullptr, nullptr);
+  XML_SetCharacterDataHandler(parser, nullptr);
+  XML_SetDefaultHandlerExpand(parser, nullptr);
+  XML_ParserFree(parser);
+  parser = nullptr;
+}
+
+void ChapterHtmlSlimParser::reportProgress(const bool force) {
+  if (!progressCallback || inputSize < MIN_SIZE_FOR_POPUP) {
+    return;
+  }
+
+  if (!force && processedBytes < inputSize && (processedBytes - lastReportedBytes) < PROGRESS_REPORT_STEP) {
+    return;
+  }
+
+  const uint32_t total = inputSize > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(inputSize);
+  uint32_t current = processedBytes > UINT32_MAX ? total : static_cast<uint32_t>(processedBytes);
+  if (current > total) {
+    current = total;
+  }
+  progressCallback.report(current, total);
+  lastReportedBytes = processedBytes;
+}
+
+size_t ChapterHtmlSlimParser::write(uint8_t c) { return write(&c, 1); }
+
+size_t ChapterHtmlSlimParser::write(const uint8_t* buffer, const size_t size) {
+  if (!parser || parserFailed || size == 0) {
+    return 0;
+  }
+
+  if (XML_Parse(parser, reinterpret_cast<const char*>(buffer), static_cast<int>(size), XML_FALSE) == XML_STATUS_ERROR) {
+    LOG_ERR("EHP", "Parse error at line %lu:\n%s", XML_GetCurrentLineNumber(parser),
+            XML_ErrorString(XML_GetErrorCode(parser)));
+    parserFailed = true;
+    cleanupParser();
+    return 0;
+  }
+
+  processedBytes += size;
+  reportProgress();
+  return size;
+}
+
+bool ChapterHtmlSlimParser::finishParse() {
+  if (parserFailed || !parser) {
+    cleanupParser();
+    return false;
+  }
+
+  if (XML_Parse(parser, "", 0, XML_TRUE) == XML_STATUS_ERROR) {
+    LOG_ERR("EHP", "Parse error at line %lu:\n%s", XML_GetCurrentLineNumber(parser),
+            XML_ErrorString(XML_GetErrorCode(parser)));
+    cleanupParser();
+    return false;
+  }
+
+  processedBytes = inputSize;
+  reportProgress(true);
+  cleanupParser();
+
+  // Process last page if there is still text.
+  if (currentTextBlock) {
+    makePages();
+    if (!pendingAnchorId.empty()) {
+      anchorData.push_back({std::move(pendingAnchorId), static_cast<uint16_t>(completedPageCount)});
+      pendingAnchorId.clear();
+    }
+    completePageFn(std::move(currentPage));
+    completedPageCount++;
+    currentPage.reset();
+    currentTextBlock.reset();
+  }
+
+  return true;
 }
 
 // Update effective bold/italic/underline based on block style and inline style stack
@@ -316,9 +422,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
             bool extractSuccess = false;
             if (Storage.openFileForWrite("EHP", cachedImagePath, cachedImageFile)) {
               extractSuccess = self->epub->readItemContentsToStream(resolvedPath, cachedImageFile, 4096);
-              cachedImageFile.flush();
               cachedImageFile.close();
-              delay(50);  // Give SD card time to sync
             }
 
             if (extractSuccess) {
@@ -981,94 +1085,28 @@ bool ChapterHtmlSlimParser::parseAndBuildPages() {
   paragraphAlignmentBlockStyle.alignment = align;
   startNewTextBlock(paragraphAlignmentBlockStyle);
 
-  const XML_Parser parser = XML_ParserCreate(nullptr);
-  int done;
-
-  if (!parser) {
-    LOG_ERR("EHP", "Couldn't allocate memory for parser");
+  size_t fileSize = 0;
+  if (!epub->getItemSize(filepath, &fileSize)) {
+    LOG_ERR("EHP", "Failed to get item size for %s", filepath.c_str());
     return false;
   }
 
-  // Handle HTML entities (like &nbsp;) that aren't in XML spec or DTD
-  // Using DefaultHandlerExpand preserves normal entity expansion from DOCTYPE
-  XML_SetDefaultHandlerExpand(parser, defaultHandlerExpand);
-
-  FsFile file;
-  if (!Storage.openFileForRead("EHP", filepath, file)) {
-    XML_ParserFree(parser);
+  if (!beginParse(fileSize)) {
     return false;
   }
-
-  // Get file size to decide whether to show indexing popup.
-  if (popupFn && file.size() >= MIN_SIZE_FOR_POPUP) {
-    popupFn();
-  }
-
-  XML_SetUserData(parser, this);
-  XML_SetElementHandler(parser, startElement, endElement);
-  XML_SetCharacterDataHandler(parser, characterData);
 
   // Compute the time taken to parse and build pages
   const uint32_t chapterStartTime = millis();
-  do {
-    void* const buf = XML_GetBuffer(parser, PARSE_BUFFER_SIZE);
-    if (!buf) {
-      LOG_ERR("EHP", "Couldn't allocate memory for buffer");
-      XML_StopParser(parser, XML_FALSE);                // Stop any pending processing
-      XML_SetElementHandler(parser, nullptr, nullptr);  // Clear callbacks
-      XML_SetCharacterDataHandler(parser, nullptr);
-      XML_ParserFree(parser);
-      file.close();
-      return false;
-    }
-
-    const size_t len = file.read(buf, PARSE_BUFFER_SIZE);
-
-    if (len == 0 && file.available() > 0) {
-      LOG_ERR("EHP", "File read error");
-      XML_StopParser(parser, XML_FALSE);                // Stop any pending processing
-      XML_SetElementHandler(parser, nullptr, nullptr);  // Clear callbacks
-      XML_SetCharacterDataHandler(parser, nullptr);
-      XML_ParserFree(parser);
-      file.close();
-      return false;
-    }
-
-    done = file.available() == 0;
-
-    if (XML_ParseBuffer(parser, static_cast<int>(len), done) == XML_STATUS_ERROR) {
-      LOG_ERR("EHP", "Parse error at line %lu:\n%s", XML_GetCurrentLineNumber(parser),
-              XML_ErrorString(XML_GetErrorCode(parser)));
-      XML_StopParser(parser, XML_FALSE);                // Stop any pending processing
-      XML_SetElementHandler(parser, nullptr, nullptr);  // Clear callbacks
-      XML_SetCharacterDataHandler(parser, nullptr);
-      XML_ParserFree(parser);
-      file.close();
-      return false;
-    }
-  } while (!done);
-  LOG_DBG("EHP", "Time to parse and build pages: %lu ms", millis() - chapterStartTime);
-
-  XML_StopParser(parser, XML_FALSE);                // Stop any pending processing
-  XML_SetElementHandler(parser, nullptr, nullptr);  // Clear callbacks
-  XML_SetCharacterDataHandler(parser, nullptr);
-  XML_ParserFree(parser);
-  file.close();
-
-  // Process last page if there is still text
-  if (currentTextBlock) {
-    makePages();
-    if (!pendingAnchorId.empty()) {
-      anchorData.push_back({std::move(pendingAnchorId), static_cast<uint16_t>(completedPageCount)});
-      pendingAnchorId.clear();
-    }
-    completePageFn(std::move(currentPage));
-    completedPageCount++;
-    currentPage.reset();
-    currentTextBlock.reset();
+  const bool streamSuccess = epub->readItemContentsToStream(filepath, *this, PARSE_BUFFER_SIZE);
+  if (!streamSuccess) {
+    LOG_ERR("EHP", "Failed to stream chapter contents for %s", filepath.c_str());
+    cleanupParser();
+    return false;
   }
 
-  return true;
+  const bool success = finishParse();
+  LOG_DBG("EHP", "Time to parse and build pages: %lu ms", millis() - chapterStartTime);
+  return success;
 }
 
 void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line) {

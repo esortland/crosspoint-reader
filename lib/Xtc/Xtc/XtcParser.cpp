@@ -385,9 +385,7 @@ size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSiz
   return bytesRead;
 }
 
-XtcError XtcParser::loadPageStreaming(uint32_t pageIndex,
-                                      std::function<void(const uint8_t* data, size_t size, size_t offset)> callback,
-                                      size_t chunkSize) {
+XtcError XtcParser::loadPageStreaming(uint32_t pageIndex, PageChunkCallback callback, size_t chunkSize) {
   if (!m_isOpen) {
     return XtcError::FILE_NOT_FOUND;
   }
@@ -433,7 +431,7 @@ XtcError XtcParser::loadPageStreaming(uint32_t pageIndex,
       return XtcError::READ_ERROR;
     }
 
-    callback(chunk.data(), bytesRead, totalRead);
+    callback.emit(chunk.data(), bytesRead, totalRead);
     totalRead += bytesRead;
   }
 

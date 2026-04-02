@@ -7,19 +7,70 @@
 #include <Serialization.h>
 #include <Utf8.h>
 
+#include <algorithm>
+
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
+#include "ReaderBookmarkSelectionActivity.h"
+#include "ReaderStatsActivity.h"
 #include "ReaderUtils.h"
 #include "RecentBooksStore.h"
+#include "TxtReaderMenuActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
 namespace {
 constexpr size_t CHUNK_SIZE = 8 * 1024;  // 8KB chunk for reading
+constexpr unsigned long minManualPageTurnMs = 250;
+constexpr unsigned long maxManualPageTurnMs = 30UL * 60UL * 1000UL;
 // Cache file magic and version
 constexpr uint32_t CACHE_MAGIC = 0x54585449;  // "TXTI"
 constexpr uint8_t CACHE_VERSION = 2;          // Increment when cache format changes
+
+size_t clampToUtf8Boundary(const std::string& text, const size_t start, const size_t candidateEnd, const size_t limit) {
+  size_t end = std::min(candidateEnd, limit);
+  if (end >= limit) {
+    return limit;
+  }
+  while (end > start && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+    end--;
+  }
+  if (end == start) {
+    end = std::min(start + 1, limit);
+    while (end < limit && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+      end++;
+    }
+  }
+  return end;
+}
+
+size_t nextUtf8Boundary(const std::string& text, const size_t pos, const size_t limit) {
+  size_t next = std::min(pos + 1, limit);
+  while (next < limit && (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80) {
+    next++;
+  }
+  return next;
+}
+
+std::string formatDurationMs(unsigned long durationMs) {
+  if (durationMs < 60UL * 1000UL) {
+    const unsigned long seconds = std::max(1UL, durationMs / 1000UL);
+    return std::to_string(seconds) + "s";
+  }
+
+  const unsigned long totalMinutes = durationMs / (60UL * 1000UL);
+  if (totalMinutes < 60UL) {
+    return std::to_string(totalMinutes) + "m";
+  }
+
+  const unsigned long hours = totalMinutes / 60UL;
+  const unsigned long minutes = totalMinutes % 60UL;
+  if (minutes == 0) {
+    return std::to_string(hours) + "h";
+  }
+  return std::to_string(hours) + "h " + std::to_string(minutes) + "m";
+}
 }  // namespace
 
 void TxtReaderActivity::onEnter() {
@@ -29,9 +80,14 @@ void TxtReaderActivity::onEnter() {
     return;
   }
 
-  ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+  globalSettingsSnapshot.captureCurrent();
+  hasGlobalSettingsSnapshot = true;
 
   txt->setupCacheDir();
+  ReaderBookStateStore::load(txt->getCachePath(), readerBookState);
+  applyBookProfileIfNeeded();
+
+  ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
 
   // Save current txt as last opened file and add to recent books
   auto filePath = txt->getPath();
@@ -45,6 +101,9 @@ void TxtReaderActivity::onEnter() {
 }
 
 void TxtReaderActivity::onExit() {
+  if (txt) {
+    persistProgressIfNeeded(true);
+  }
   Activity::onExit();
 
   // Reset orientation back to portrait for the rest of the UI
@@ -55,9 +114,48 @@ void TxtReaderActivity::onExit() {
   APP_STATE.readerActivityLoadCount = 0;
   APP_STATE.saveToFile();
   txt.reset();
+  restoreGlobalSettingsSnapshot();
 }
 
 void TxtReaderActivity::loop() {
+  if (initialized) {
+    persistProgressIfNeeded();
+  }
+
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    int bookProgressPercent = 0;
+    if (totalPages > 0) {
+      bookProgressPercent = static_cast<int>(((currentPage + 1) * 100.0f) / totalPages);
+      if (bookProgressPercent < 0) {
+        bookProgressPercent = 0;
+      } else if (bookProgressPercent > 100) {
+        bookProgressPercent = 100;
+      }
+    }
+    startActivityForResult(std::make_unique<TxtReaderMenuActivity>(
+                               renderer, mappedInput, txt->getTitle(), currentPage + 1, totalPages, bookProgressPercent,
+                               SETTINGS.orientation, readerBookState.profile.enabled),
+                           [this](const ActivityResult& result) {
+                             const auto& menu = std::get<MenuResult>(result.data);
+                             if (SETTINGS.orientation != menu.orientation) {
+                               SETTINGS.orientation = menu.orientation;
+                               if (readerBookState.profile.enabled) {
+                                 readerBookState.profile.settings.orientation = menu.orientation;
+                                 persistReaderState();
+                               } else {
+                                 SETTINGS.saveToFile();
+                               }
+                               ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+                               initialized = false;
+                             }
+
+                             if (!result.isCancelled) {
+                               onReaderMenuConfirm(menu.action);
+                             }
+                           });
+    return;
+  }
+
   // Long press BACK (1s+) goes to file selection
   if (mappedInput.isPressed(MappedInputManager::Button::Back) && mappedInput.getHeldTime() >= ReaderUtils::GO_HOME_MS) {
     activityManager.goToFileBrowser(txt ? txt->getPath() : "");
@@ -77,9 +175,11 @@ void TxtReaderActivity::loop() {
   }
 
   if (prevTriggered && currentPage > 0) {
+    recordManualPageTurn();
     currentPage--;
     requestUpdate();
   } else if (nextTriggered && currentPage < totalPages - 1) {
+    recordManualPageTurn();
     currentPage++;
     requestUpdate();
   }
@@ -123,23 +223,29 @@ void TxtReaderActivity::initializeReader() {
 
   // Load saved progress
   loadProgress();
+  progressDebouncer.reset(currentProgressSnapshot(), millis());
 
   initialized = true;
 }
 
 void TxtReaderActivity::buildPageIndex() {
   pageOffsets.clear();
+  const size_t fileSize = txt->getFileSize();
+  const size_t estimatedPages = std::min<size_t>((fileSize / 1024) + 1, 1024);
+  pageOffsets.reserve(std::max<size_t>(32, estimatedPages));
   pageOffsets.push_back(0);  // First page starts at offset 0
 
   size_t offset = 0;
-  const size_t fileSize = txt->getFileSize();
 
   LOG_DBG("TRS", "Building page index for %zu bytes...", fileSize);
 
-  GUI.drawPopup(renderer, tr(STR_INDEXING));
+  const Rect popupRect = GUI.drawPopup(renderer, tr(STR_INDEXING));
+  int lastProgress = -1;
+  GUI.fillPopupProgress(renderer, popupRect, 0);
 
   while (offset < fileSize) {
     std::vector<std::string> tempLines;
+    tempLines.reserve(linesPerPage);
     size_t nextOffset = offset;
 
     if (!loadPageAtOffset(offset, tempLines, nextOffset)) {
@@ -156,10 +262,20 @@ void TxtReaderActivity::buildPageIndex() {
       pageOffsets.push_back(offset);
     }
 
+    const int progress = fileSize > 0 ? static_cast<int>((static_cast<uint64_t>(offset) * 100ULL) / fileSize) : 100;
+    if (progress != lastProgress) {
+      GUI.fillPopupProgress(renderer, popupRect, progress);
+      lastProgress = progress;
+    }
+
     // Yield to other tasks periodically
     if (pageOffsets.size() % 20 == 0) {
       vTaskDelay(1);
     }
+  }
+
+  if (lastProgress != 100) {
+    GUI.fillPopupProgress(renderer, popupRect, 100);
   }
 
   totalPages = pageOffsets.size();
@@ -168,6 +284,9 @@ void TxtReaderActivity::buildPageIndex() {
 
 bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>& outLines, size_t& nextOffset) {
   outLines.clear();
+  if (outLines.capacity() < static_cast<size_t>(linesPerPage)) {
+    outLines.reserve(linesPerPage);
+  }
   const size_t fileSize = txt->getFileSize();
 
   if (offset >= fileSize) {
@@ -215,13 +334,15 @@ bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>
 
     // Extract line content for display (without CR/LF)
     std::string line(reinterpret_cast<char*>(buffer + pos), displayLen);
+    std::string measuredText;
+    measuredText.reserve(displayLen);
 
     // Track position within this source line (in bytes from pos)
     size_t lineBytePos = 0;
 
     // Word wrap if needed
     while (!line.empty() && static_cast<int>(outLines.size()) < linesPerPage) {
-      int lineWidth = renderer.getTextWidth(cachedFontId, line.c_str());
+      const int lineWidth = renderer.getTextWidth(cachedFontId, line.c_str());
 
       if (lineWidth <= viewportWidth) {
         outLines.push_back(line);
@@ -230,27 +351,35 @@ bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>
         break;
       }
 
-      // Find break point
-      size_t breakPos = line.length();
-      while (breakPos > 0 && renderer.getTextWidth(cachedFontId, line.substr(0, breakPos).c_str()) > viewportWidth) {
-        // Try to break at space
-        size_t spacePos = line.rfind(' ', breakPos - 1);
+      size_t low = 1;
+      size_t high = line.size();
+      size_t bestFit = 0;
+      while (low <= high) {
+        const size_t midpoint = low + (high - low) / 2;
+        const size_t candidateEnd = clampToUtf8Boundary(line, 0, midpoint, line.size());
+        measuredText.assign(line, 0, candidateEnd);
+        if (renderer.getTextWidth(cachedFontId, measuredText.c_str()) <= viewportWidth) {
+          bestFit = candidateEnd;
+          low = midpoint + 1;
+        } else {
+          if (midpoint == 0) {
+            break;
+          }
+          high = midpoint - 1;
+        }
+      }
+
+      size_t breakPos = bestFit;
+      if (breakPos > 0) {
+        const size_t spacePos = line.rfind(' ', breakPos - 1);
         if (spacePos != std::string::npos && spacePos > 0) {
           breakPos = spacePos;
-        } else {
-          // Break at character boundary for UTF-8
-          breakPos--;
-          // Make sure we don't break in the middle of a UTF-8 sequence
-          while (breakPos > 0 && (line[breakPos] & 0xC0) == 0x80) {
-            breakPos--;
-          }
         }
       }
 
       if (breakPos == 0) {
-        breakPos = 1;
+        breakPos = nextUtf8Boundary(line, 0, line.size());
       }
-
       outLines.push_back(line.substr(0, breakPos));
 
       // Skip space at break point
@@ -322,8 +451,8 @@ void TxtReaderActivity::render(RenderLock&&) {
   renderer.clearScreen();
   renderPage();
 
-  // Save progress
-  saveProgress();
+  progressDebouncer.observe(currentProgressSnapshot());
+  persistProgressIfNeeded();
 }
 
 void TxtReaderActivity::renderPage() {
@@ -392,7 +521,7 @@ void TxtReaderActivity::renderStatusBar() const {
   GUI.drawStatusBar(renderer, progress, currentPage + 1, totalPages, title);
 }
 
-void TxtReaderActivity::saveProgress() const {
+bool TxtReaderActivity::saveProgress() const {
   FsFile f;
   if (Storage.openFileForWrite("TRS", txt->getCachePath() + "/progress.bin", f)) {
     uint8_t data[4];
@@ -402,7 +531,34 @@ void TxtReaderActivity::saveProgress() const {
     data[3] = 0;
     f.write(data, 4);
     f.close();
+    LOG_DBG("TRS", "Progress saved: page %d/%d", currentPage, totalPages);
+    return true;
   }
+  LOG_ERR("TRS", "Could not save progress!");
+  return false;
+}
+
+ReaderProgressSnapshot TxtReaderActivity::currentProgressSnapshot() const {
+  return {.chapterIndex = 0, .pageNumber = currentPage, .pageCount = totalPages};
+}
+
+bool TxtReaderActivity::persistProgressIfNeeded(const bool force) {
+  if (!txt || !initialized) {
+    return false;
+  }
+
+  const ReaderProgressSnapshot snapshot = currentProgressSnapshot();
+  const unsigned long nowMs = millis();
+  if (!progressDebouncer.needsPersist(nowMs, force)) {
+    return false;
+  }
+
+  if (!saveProgress()) {
+    return false;
+  }
+
+  progressDebouncer.markPersisted(snapshot, nowMs);
+  return true;
 }
 
 void TxtReaderActivity::loadProgress() {
@@ -420,6 +576,156 @@ void TxtReaderActivity::loadProgress() {
       LOG_DBG("TRS", "Loaded progress: page %d/%d", currentPage, totalPages);
     }
     f.close();
+  }
+}
+
+bool TxtReaderActivity::persistReaderState() const {
+  if (!txt) {
+    return false;
+  }
+  return ReaderBookStateStore::save(txt->getCachePath(), readerBookState);
+}
+
+void TxtReaderActivity::applyBookProfileIfNeeded() { readerBookState.profile.applyToCurrentSettings(); }
+
+void TxtReaderActivity::restoreGlobalSettingsSnapshot() {
+  if (!hasGlobalSettingsSnapshot) {
+    return;
+  }
+  globalSettingsSnapshot.apply();
+}
+
+void TxtReaderActivity::recordManualPageTurn() {
+  const unsigned long now = millis();
+  if (lastManualPageTurnAt != 0) {
+    const unsigned long delta = now - lastManualPageTurnAt;
+    if (delta >= minManualPageTurnMs && delta <= maxManualPageTurnMs) {
+      if (manualPageTurnSamples == 0) {
+        averageManualPageTurnMs = static_cast<float>(delta);
+      } else {
+        averageManualPageTurnMs = averageManualPageTurnMs * 0.75f + static_cast<float>(delta) * 0.25f;
+      }
+      if (manualPageTurnSamples < UINT16_MAX) {
+        manualPageTurnSamples++;
+      }
+    }
+  }
+  lastManualPageTurnAt = now;
+}
+
+std::string TxtReaderActivity::buildBookmarkLabel() const {
+  const auto nonEmpty = std::find_if(currentPageLines.begin(), currentPageLines.end(),
+                                     [](const std::string& line) { return !line.empty(); });
+  if (nonEmpty != currentPageLines.end()) {
+    return *nonEmpty;
+  }
+  return std::string(tr(STR_PAGE_LABEL)) + " " + std::to_string(currentPage + 1);
+}
+
+void TxtReaderActivity::captureBookmark() {
+  auto existing = std::find_if(readerBookState.bookmarks.begin(), readerBookState.bookmarks.end(),
+                               [this](const ReaderBookmark& bookmark) {
+                                 return bookmark.chapterIndex == 0 && bookmark.pageNumber == currentPage;
+                               });
+
+  ReaderBookmark bookmark{0, static_cast<uint16_t>(currentPage), buildBookmarkLabel()};
+  if (existing != readerBookState.bookmarks.end()) {
+    *existing = bookmark;
+    if (existing != readerBookState.bookmarks.begin()) {
+      std::rotate(readerBookState.bookmarks.begin(), existing, existing + 1);
+    }
+  } else {
+    readerBookState.bookmarks.insert(readerBookState.bookmarks.begin(), std::move(bookmark));
+    if (readerBookState.bookmarks.size() > ReaderBookStateStore::MAX_BOOKMARKS) {
+      readerBookState.bookmarks.resize(ReaderBookStateStore::MAX_BOOKMARKS);
+    }
+  }
+
+  persistReaderState();
+  requestUpdate();
+}
+
+void TxtReaderActivity::openBookmarks() {
+  std::vector<ReaderBookmarkListItem> items;
+  items.reserve(readerBookState.bookmarks.size());
+  std::transform(readerBookState.bookmarks.begin(), readerBookState.bookmarks.end(), std::back_inserter(items),
+                 [](const ReaderBookmark& bookmark) {
+                   return ReaderBookmarkListItem{
+                       bookmark.label,
+                       std::string(tr(STR_PAGE_LABEL)) + " " + std::to_string(bookmark.pageNumber + 1),
+                       0,
+                       bookmark.pageNumber,
+                   };
+                 });
+
+  startActivityForResult(
+      std::make_unique<ReaderBookmarkSelectionActivity>(renderer, mappedInput, tr(STR_BOOKMARKS), std::move(items)),
+      [this](const ActivityResult& result) {
+        if (!result.isCancelled) {
+          currentPage = std::get<BookmarkJumpResult>(result.data).page;
+          requestUpdate();
+        } else {
+          requestUpdate();
+        }
+      });
+}
+
+void TxtReaderActivity::toggleBookProfile() {
+  if (readerBookState.profile.enabled) {
+    readerBookState.profile.enabled = false;
+    persistReaderState();
+    restoreGlobalSettingsSnapshot();
+    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+    initialized = false;
+    requestUpdate();
+    return;
+  }
+
+  readerBookState.profile.captureCurrentSettings();
+  persistReaderState();
+  requestUpdate();
+}
+
+void TxtReaderActivity::showReadingStats() {
+  std::vector<std::string> lines;
+  lines.reserve(2);
+
+  if (averageManualPageTurnMs <= 0.0f || manualPageTurnSamples == 0) {
+    lines.push_back(tr(STR_ETA_NOT_READY));
+  } else {
+    const int remainingPages = std::max(0, totalPages - (currentPage + 1));
+    const unsigned long etaMs =
+        static_cast<unsigned long>(averageManualPageTurnMs * static_cast<float>(remainingPages));
+    lines.push_back(std::string(tr(STR_BOOK_ETA)) + ": " + formatDurationMs(etaMs));
+    lines.push_back(std::string(tr(STR_READING_PACE)) + ": " +
+                    formatDurationMs(static_cast<unsigned long>(averageManualPageTurnMs)) + "/" + tr(STR_PAGE_LABEL));
+  }
+
+  startActivityForResult(
+      std::make_unique<ReaderStatsActivity>(renderer, mappedInput, tr(STR_READING_STATS), std::move(lines)),
+      [this](const ActivityResult&) { requestUpdate(); });
+}
+
+void TxtReaderActivity::onReaderMenuConfirm(const int actionValue) {
+  switch (static_cast<TxtReaderMenuActivity::MenuAction>(actionValue)) {
+    case TxtReaderMenuActivity::MenuAction::ROTATE_SCREEN:
+      requestUpdate();
+      break;
+    case TxtReaderMenuActivity::MenuAction::ADD_BOOKMARK:
+      captureBookmark();
+      break;
+    case TxtReaderMenuActivity::MenuAction::BOOKMARKS:
+      openBookmarks();
+      break;
+    case TxtReaderMenuActivity::MenuAction::READING_STATS:
+      showReadingStats();
+      break;
+    case TxtReaderMenuActivity::MenuAction::TOGGLE_BOOK_PROFILE:
+      toggleBookProfile();
+      break;
+    case TxtReaderMenuActivity::MenuAction::GO_HOME:
+      onGoHome();
+      break;
   }
 }
 

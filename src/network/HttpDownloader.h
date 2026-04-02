@@ -1,7 +1,6 @@
 #pragma once
 #include <HalStorage.h>
 
-#include <functional>
 #include <string>
 
 /**
@@ -10,7 +9,22 @@
  */
 class HttpDownloader {
  public:
-  using ProgressCallback = std::function<void(size_t downloaded, size_t total)>;
+  struct ProgressCallback {
+    void* ctx;
+    void (*fn)(void* ctx, size_t downloaded, size_t total);
+
+    constexpr ProgressCallback() : ctx(nullptr), fn(nullptr) {}
+    constexpr ProgressCallback(void* callbackCtx, void (*callbackFn)(void*, size_t, size_t))
+        : ctx(callbackCtx), fn(callbackFn) {}
+
+    void report(size_t downloaded, size_t total) const {
+      if (fn) {
+        fn(ctx, downloaded, total);
+      }
+    }
+
+    explicit operator bool() const { return fn != nullptr; }
+  };
 
   enum DownloadError {
     OK = 0,
@@ -37,5 +51,5 @@ class HttpDownloader {
    * @return DownloadError indicating success or failure type
    */
   static DownloadError downloadToFile(const std::string& url, const std::string& destPath,
-                                      ProgressCallback progress = nullptr);
+                                      ProgressCallback progress = ProgressCallback());
 };

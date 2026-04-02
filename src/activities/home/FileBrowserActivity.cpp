@@ -7,8 +7,10 @@
 #include <I18n.h>
 
 #include <algorithm>
+#include <cctype>
 
 #include "../util/ConfirmationActivity.h"
+#include "../util/KeyboardEntryActivity.h"
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
@@ -16,6 +18,14 @@
 
 namespace {
 constexpr unsigned long GO_HOME_MS = 1000;
+constexpr size_t MAX_FOLDER_CURSOR_HISTORY = 16;
+
+struct FolderCursorEntry {
+  std::string path;
+  size_t selectorIndex = 0;
+};
+
+std::vector<FolderCursorEntry> folderCursorHistory;
 }  // namespace
 
 void sortFileList(std::vector<std::string>& strs) {
@@ -70,6 +80,15 @@ void sortFileList(std::vector<std::string>& strs) {
   });
 }
 
+std::string getFileName(std::string filename);
+
+std::string normalizedBrowserName(const std::string& entry) {
+  std::string name = getFileName(entry);
+  std::transform(name.begin(), name.end(), name.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return name;
+}
+
 void FileBrowserActivity::loadFiles() {
   files.clear();
 
@@ -109,12 +128,13 @@ void FileBrowserActivity::onEnter() {
   Activity::onEnter();
 
   loadFiles();
-  selectorIndex = 0;
+  restoreSelection();
 
   requestUpdate();
 }
 
 void FileBrowserActivity::onExit() {
+  rememberSelection();
   Activity::onExit();
   files.clear();
 }
@@ -128,12 +148,25 @@ void FileBrowserActivity::clearFileMetadata(const std::string& fullPath) {
 }
 
 void FileBrowserActivity::loop() {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Power) && !files.empty()) {
+    startActivityForResult(std::make_unique<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_SEARCH_FILES), "", 24),
+                           [this](const ActivityResult& result) {
+                             if (!result.isCancelled) {
+                               const auto& kb = std::get<KeyboardResult>(result.data);
+                               jumpToQuery(kb.text);
+                               requestUpdate();
+                             }
+                           });
+    return;
+  }
+
   // Long press BACK (1s+) goes to root folder
   if (mappedInput.isPressed(MappedInputManager::Button::Back) && mappedInput.getHeldTime() >= GO_HOME_MS &&
       basepath != "/") {
+    rememberSelection();
     basepath = "/";
     loadFiles();
-    selectorIndex = 0;
+    restoreSelection();
     return;
   }
 
@@ -183,11 +216,13 @@ void FileBrowserActivity::loop() {
       if (basepath.back() != '/') basepath += "/";
 
       if (isDirectory) {
+        rememberSelection();
         basepath += entry.substr(0, entry.length() - 1);
         loadFiles();
-        selectorIndex = 0;
+        restoreSelection();
         requestUpdate();
       } else {
+        rememberSelection();
         onSelectBook(basepath + entry);
       }
     }
@@ -199,6 +234,7 @@ void FileBrowserActivity::loop() {
     if (mappedInput.getHeldTime() < GO_HOME_MS) {
       if (basepath != "/") {
         const std::string oldPath = basepath;
+        rememberSelection();
 
         basepath.replace(basepath.find_last_of('/'), std::string::npos, "");
         if (basepath.empty()) basepath = "/";
@@ -207,6 +243,9 @@ void FileBrowserActivity::loop() {
         const auto pos = oldPath.find_last_of('/');
         const std::string dirName = oldPath.substr(pos + 1) + "/";
         selectorIndex = findEntry(dirName);
+        if (selectorIndex == 0 && !files.empty() && files[0] != dirName) {
+          restoreSelection();
+        }
 
         requestUpdate();
       } else {
@@ -283,4 +322,63 @@ size_t FileBrowserActivity::findEntry(const std::string& name) const {
   for (size_t i = 0; i < files.size(); i++)
     if (files[i] == name) return i;
   return 0;
+}
+
+void FileBrowserActivity::rememberSelection() const {
+  const size_t clampedIndex = files.empty() ? 0 : std::min(selectorIndex, files.size() - 1);
+  auto existing = std::find_if(folderCursorHistory.begin(), folderCursorHistory.end(),
+                               [this](const FolderCursorEntry& entry) { return entry.path == basepath; });
+  if (existing != folderCursorHistory.end()) {
+    existing->selectorIndex = clampedIndex;
+    return;
+  }
+
+  if (folderCursorHistory.size() >= MAX_FOLDER_CURSOR_HISTORY) {
+    folderCursorHistory.erase(folderCursorHistory.begin());
+  }
+  folderCursorHistory.push_back({basepath, clampedIndex});
+}
+
+void FileBrowserActivity::restoreSelection() {
+  if (files.empty()) {
+    selectorIndex = 0;
+    return;
+  }
+
+  auto existing = std::find_if(folderCursorHistory.begin(), folderCursorHistory.end(),
+                               [this](const FolderCursorEntry& entry) { return entry.path == basepath; });
+  if (existing == folderCursorHistory.end()) {
+    selectorIndex = 0;
+    return;
+  }
+
+  selectorIndex = std::min(existing->selectorIndex, files.size() - 1);
+}
+
+void FileBrowserActivity::jumpToQuery(const std::string& query) {
+  if (files.empty() || query.empty()) {
+    return;
+  }
+
+  std::string normalizedQuery = query;
+  std::transform(normalizedQuery.begin(), normalizedQuery.end(), normalizedQuery.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+  for (size_t i = 0; i < files.size(); i++) {
+    const std::string normalizedName = normalizedBrowserName(files[i]);
+    if (normalizedName.rfind(normalizedQuery, 0) == 0) {
+      selectorIndex = i;
+      rememberSelection();
+      return;
+    }
+  }
+
+  for (size_t i = 0; i < files.size(); i++) {
+    const std::string normalizedName = normalizedBrowserName(files[i]);
+    if (normalizedName.find(normalizedQuery) != std::string::npos) {
+      selectorIndex = i;
+      rememberSelection();
+      return;
+    }
+  }
 }

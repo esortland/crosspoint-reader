@@ -18,7 +18,7 @@ namespace {
 class FileWriteStream final : public Stream {
  public:
   FileWriteStream(FsFile& file, size_t total, HttpDownloader::ProgressCallback progress)
-      : file_(file), total_(total), progress_(std::move(progress)) {}
+      : file_(file), total_(total), progress_(progress) {}
 
   size_t write(uint8_t byte) override { return write(&byte, 1); }
 
@@ -30,7 +30,7 @@ class FileWriteStream final : public Stream {
     }
     downloaded_ += written;
     if (progress_ && total_ > 0) {
-      progress_(downloaded_, total_);
+      progress_.report(downloaded_, total_);
     }
     return written;
   }
@@ -143,14 +143,14 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
     LOG_DBG("HTTP", "Content-Length: unknown");
   }
 
-  // Remove existing file if present
-  if (Storage.exists(destPath.c_str())) {
-    Storage.remove(destPath.c_str());
+  const std::string tempPath = destPath + ".part";
+  if (Storage.exists(tempPath.c_str())) {
+    Storage.remove(tempPath.c_str());
   }
 
   // Open file for writing
   FsFile file;
-  if (!Storage.openFileForWrite("HTTP", destPath.c_str(), file)) {
+  if (!Storage.openFileForWrite("HTTP", tempPath.c_str(), file)) {
     LOG_ERR("HTTP", "Failed to open file for writing");
     http.end();
     return FILE_ERROR;
@@ -165,7 +165,7 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
 
   if (writeResult < 0) {
     LOG_ERR("HTTP", "writeToStream error: %d", writeResult);
-    Storage.remove(destPath.c_str());
+    Storage.remove(tempPath.c_str());
     return HTTP_ERROR;
   }
 
@@ -175,21 +175,33 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
   // Guard against partial writes even if HTTPClient completes.
   if (!fileStream.ok()) {
     LOG_ERR("HTTP", "Write failed during download");
-    Storage.remove(destPath.c_str());
+    Storage.remove(tempPath.c_str());
     return FILE_ERROR;
   }
 
   if (contentLength == 0 && downloaded == 0) {
     LOG_ERR("HTTP", "Download failed: no data received");
-    Storage.remove(destPath.c_str());
+    Storage.remove(tempPath.c_str());
     return HTTP_ERROR;
   }
 
   // Verify download size if known
   if (contentLength > 0 && downloaded != contentLength) {
     LOG_ERR("HTTP", "Size mismatch: got %zu, expected %zu", downloaded, contentLength);
-    Storage.remove(destPath.c_str());
+    Storage.remove(tempPath.c_str());
     return HTTP_ERROR;
+  }
+
+  if (Storage.exists(destPath.c_str())) {
+    LOG_ERR("HTTP", "Destination already exists: %s", destPath.c_str());
+    Storage.remove(tempPath.c_str());
+    return FILE_ERROR;
+  }
+
+  if (!Storage.rename(tempPath.c_str(), destPath.c_str())) {
+    LOG_ERR("HTTP", "Failed to finalize download: %s", destPath.c_str());
+    Storage.remove(tempPath.c_str());
+    return FILE_ERROR;
   }
 
   return OK;

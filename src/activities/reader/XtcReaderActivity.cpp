@@ -9,8 +9,11 @@
 
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalDisplay.h>
 #include <HalStorage.h>
 #include <I18n.h>
+
+#include <cstring>
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
@@ -36,6 +39,7 @@ void XtcReaderActivity::onEnter() {
 
   // Load saved progress
   loadProgress();
+  progressDebouncer.reset(currentProgressSnapshot(), millis());
 
   // Save current XTC as last opened book and add to recent books
   APP_STATE.openEpubPath = xtc->getPath();
@@ -47,6 +51,9 @@ void XtcReaderActivity::onEnter() {
 }
 
 void XtcReaderActivity::onExit() {
+  if (xtc) {
+    persistProgressIfNeeded(true);
+  }
   Activity::onExit();
 
   APP_STATE.readerActivityLoadCount = 0;
@@ -55,6 +62,13 @@ void XtcReaderActivity::onExit() {
 }
 
 void XtcReaderActivity::loop() {
+  if (!xtc) {
+    finish();
+    return;
+  }
+
+  persistProgressIfNeeded();
+
   // Enter chapter selection activity
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
     if (xtc && xtc->hasChapters() && !xtc->getChapters().empty()) {
@@ -139,7 +153,8 @@ void XtcReaderActivity::render(RenderLock&&) {
   }
 
   renderPage();
-  saveProgress();
+  progressDebouncer.observe(currentProgressSnapshot());
+  persistProgressIfNeeded();
 }
 
 void XtcReaderActivity::renderPage() {
@@ -186,6 +201,100 @@ void XtcReaderActivity::renderPage() {
   const uint16_t maxSrcY = pageHeight;
 
   if (bitDepth == 2) {
+    const size_t physicalBufferSize = GfxRenderer::getBufferSize();
+    // Three 48 KB physical masks are allocated only for the active render to trade
+    // temporary heap for much less repeated decode work. Stack allocation is not viable
+    // at this size on ESP32-C3.
+    auto* bwBuffer = static_cast<uint8_t*>(malloc(physicalBufferSize));
+    auto* lsbBuffer = static_cast<uint8_t*>(malloc(physicalBufferSize));
+    auto* msbBuffer = static_cast<uint8_t*>(malloc(physicalBufferSize));
+
+    if (renderer.getOrientation() == GfxRenderer::Orientation::Portrait && bwBuffer && lsbBuffer && msbBuffer) {
+      memset(bwBuffer, 0xFF, physicalBufferSize);
+      memset(lsbBuffer, 0x00, physicalBufferSize);
+      memset(msbBuffer, 0x00, physicalBufferSize);
+
+      const size_t planeSize = (static_cast<size_t>(pageWidth) * pageHeight + 7) / 8;
+      const uint8_t* plane1 = pageBuffer;
+      const uint8_t* plane2 = pageBuffer + planeSize;
+      const size_t colBytes = (pageHeight + 7) / 8;
+      uint32_t pixelCounts[4] = {0, 0, 0, 0};
+
+      for (uint16_t x = 0; x < pageWidth; ++x) {
+        const size_t colIndex = pageWidth - 1 - x;
+        const size_t colBase = colIndex * colBytes;
+        const uint16_t phyY = HalDisplay::DISPLAY_HEIGHT - 1 - x;
+
+        for (size_t byteInCol = 0; byteInCol < colBytes; ++byteInCol) {
+          const uint8_t bits1 = plane1[colBase + byteInCol];
+          const uint8_t bits2 = plane2[colBase + byteInCol];
+          const uint16_t baseY = static_cast<uint16_t>(byteInCol * 8);
+
+          for (uint8_t bit = 0; bit < 8 && static_cast<uint16_t>(baseY + bit) < pageHeight; ++bit) {
+            const uint16_t y = baseY + bit;
+            const uint16_t phyX = y;
+            const size_t byteIndex = static_cast<size_t>(phyY) * HalDisplay::DISPLAY_WIDTH_BYTES + (phyX / 8);
+            const uint8_t bitPosition = 7 - (phyX % 8);
+            const uint8_t pv = (((bits1 >> (7 - bit)) & 1U) << 1U) | ((bits2 >> (7 - bit)) & 1U);
+            pixelCounts[pv]++;
+
+            if (pv >= 1) {
+              bwBuffer[byteIndex] &= ~(1U << bitPosition);
+            }
+            if (pv == 1) {
+              lsbBuffer[byteIndex] |= 1U << bitPosition;
+            }
+            if (pv == 1 || pv == 2) {
+              msbBuffer[byteIndex] |= 1U << bitPosition;
+            }
+          }
+        }
+      }
+
+      LOG_DBG("XTR", "Pixel distribution: White=%lu, DarkGrey=%lu, LightGrey=%lu, Black=%lu", pixelCounts[0],
+              pixelCounts[1], pixelCounts[2], pixelCounts[3]);
+
+      uint8_t* frameBuffer = renderer.getFrameBuffer();
+      if (frameBuffer) {
+        memcpy(frameBuffer, bwBuffer, physicalBufferSize);
+        if (pagesUntilFullRefresh <= 1) {
+          renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+          pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
+        } else {
+          renderer.displayBuffer();
+          pagesUntilFullRefresh--;
+        }
+
+        memcpy(frameBuffer, lsbBuffer, physicalBufferSize);
+        renderer.copyGrayscaleLsbBuffers();
+
+        memcpy(frameBuffer, msbBuffer, physicalBufferSize);
+        renderer.copyGrayscaleMsbBuffers();
+
+        renderer.displayGrayBuffer();
+        memcpy(frameBuffer, bwBuffer, physicalBufferSize);
+        renderer.cleanupGrayscaleWithFrameBuffer();
+
+        free(msbBuffer);
+        free(lsbBuffer);
+        free(bwBuffer);
+        free(pageBuffer);
+
+        LOG_DBG("XTR", "Rendered page %lu/%lu (2-bit grayscale fast path)", currentPage + 1, xtc->getPageCount());
+        return;
+      }
+    }
+
+    if (msbBuffer) {
+      free(msbBuffer);
+    }
+    if (lsbBuffer) {
+      free(lsbBuffer);
+    }
+    if (bwBuffer) {
+      free(bwBuffer);
+    }
+
     // XTH 2-bit mode: Two bit planes, column-major order
     // - Columns scanned right to left (x = width-1 down to 0)
     // - 8 vertical pixels per byte (MSB = topmost pixel in group)
@@ -322,7 +431,7 @@ void XtcReaderActivity::renderPage() {
   LOG_DBG("XTR", "Rendered page %lu/%lu (%u-bit)", currentPage + 1, xtc->getPageCount(), bitDepth);
 }
 
-void XtcReaderActivity::saveProgress() const {
+bool XtcReaderActivity::saveProgress() const {
   FsFile f;
   if (Storage.openFileForWrite("XTR", xtc->getCachePath() + "/progress.bin", f)) {
     uint8_t data[4];
@@ -332,7 +441,36 @@ void XtcReaderActivity::saveProgress() const {
     data[3] = (currentPage >> 24) & 0xFF;
     f.write(data, 4);
     f.close();
+    LOG_DBG("XTR", "Progress saved: page %lu", currentPage);
+    return true;
   }
+  LOG_ERR("XTR", "Could not save progress!");
+  return false;
+}
+
+ReaderProgressSnapshot XtcReaderActivity::currentProgressSnapshot() const {
+  return {.chapterIndex = 0,
+          .pageNumber = static_cast<int32_t>(currentPage),
+          .pageCount = static_cast<int32_t>(xtc ? xtc->getPageCount() : 0)};
+}
+
+bool XtcReaderActivity::persistProgressIfNeeded(const bool force) {
+  if (!xtc) {
+    return false;
+  }
+
+  const ReaderProgressSnapshot snapshot = currentProgressSnapshot();
+  const unsigned long nowMs = millis();
+  if (!progressDebouncer.needsPersist(nowMs, force)) {
+    return false;
+  }
+
+  if (!saveProgress()) {
+    return false;
+  }
+
+  progressDebouncer.markPersisted(snapshot, nowMs);
+  return true;
 }
 
 void XtcReaderActivity::loadProgress() {

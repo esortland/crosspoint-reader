@@ -10,6 +10,8 @@
 #include <Logging.h>
 #include <esp_system.h>
 
+#include <algorithm>
+
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "EpubReaderChapterSelectionActivity.h"
@@ -19,6 +21,8 @@
 #include "KOReaderSyncActivity.h"
 #include "MappedInputManager.h"
 #include "QrDisplayActivity.h"
+#include "ReaderBookmarkSelectionActivity.h"
+#include "ReaderStatsActivity.h"
 #include "ReaderUtils.h"
 #include "RecentBooksStore.h"
 #include "components/UITheme.h"
@@ -28,6 +32,8 @@
 namespace {
 // pagesPerRefresh now comes from SETTINGS.getRefreshFrequency()
 constexpr unsigned long skipChapterMs = 700;
+constexpr unsigned long minManualPageTurnMs = 250;
+constexpr unsigned long maxManualPageTurnMs = 30UL * 60UL * 1000UL;
 // pages per minute, first item is 1 to prevent division by zero if accessed
 const std::vector<int> PAGE_TURN_LABELS = {1, 1, 3, 6, 12};
 
@@ -41,6 +47,30 @@ int clampPercent(int percent) {
   return percent;
 }
 
+std::string formatDurationMs(unsigned long durationMs) {
+  if (durationMs < 60UL * 1000UL) {
+    const unsigned long seconds = std::max(1UL, durationMs / 1000UL);
+    return std::to_string(seconds) + "s";
+  }
+
+  const unsigned long totalMinutes = durationMs / (60UL * 1000UL);
+  if (totalMinutes < 60UL) {
+    return std::to_string(totalMinutes) + "m";
+  }
+
+  const unsigned long hours = totalMinutes / 60UL;
+  const unsigned long minutes = totalMinutes % 60UL;
+  if (minutes == 0) {
+    return std::to_string(hours) + "h";
+  }
+  return std::to_string(hours) + "h " + std::to_string(minutes) + "m";
+}
+
+std::string formatPageSubtitle(const int chapterIndex, const int pageNumber) {
+  return std::string(tr(STR_CHAPTER_LABEL)) + " " + std::to_string(chapterIndex + 1) + "  |  " +
+         std::string(tr(STR_PAGE_LABEL)) + " " + std::to_string(pageNumber + 1);
+}
+
 }  // namespace
 
 void EpubReaderActivity::onEnter() {
@@ -50,14 +80,22 @@ void EpubReaderActivity::onEnter() {
     return;
   }
 
+  globalSettingsSnapshot.captureCurrent();
+  hasGlobalSettingsSnapshot = true;
+
+  epub->setupCacheDir();
+  ReaderBookStateStore::load(epub->getCachePath(), readerBookState);
+  applyBookProfileIfNeeded();
+
   // Configure screen orientation based on settings
   // NOTE: This affects layout math and must be applied before any render calls.
   ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
 
-  epub->setupCacheDir();
+  const std::string progressPath = epub->getCachePath() + "/progress.bin";
+  const bool hadSavedProgress = Storage.exists(progressPath.c_str());
 
   FsFile f;
-  if (Storage.openFileForRead("ERS", epub->getCachePath() + "/progress.bin", f)) {
+  if (Storage.openFileForRead("ERS", progressPath, f)) {
     uint8_t data[6];
     int dataSize = f.read(data, 6);
     if (dataSize == 4 || dataSize == 6) {
@@ -80,6 +118,14 @@ void EpubReaderActivity::onEnter() {
       LOG_DBG("ERS", "Opened for first time, navigating to text reference at index %d", textSpineIndex);
     }
   }
+  const ReaderProgressSnapshot initialSnapshot = currentProgressSnapshot();
+  if (hadSavedProgress) {
+    progressDebouncer.reset(initialSnapshot, millis());
+  } else {
+    progressDebouncer.clear();
+    progressDebouncer.observe({});
+    progressDebouncer.observe(initialSnapshot);
+  }
 
   // Save current epub as last opened epub and add to recent books
   APP_STATE.openEpubPath = epub->getPath();
@@ -91,6 +137,9 @@ void EpubReaderActivity::onEnter() {
 }
 
 void EpubReaderActivity::onExit() {
+  if (epub) {
+    persistProgressIfNeeded(currentProgressSnapshot(), true);
+  }
   Activity::onExit();
 
   // Reset orientation back to portrait for the rest of the UI
@@ -100,6 +149,7 @@ void EpubReaderActivity::onExit() {
   APP_STATE.saveToFile();
   section.reset();
   epub.reset();
+  restoreGlobalSettingsSnapshot();
 }
 
 void EpubReaderActivity::loop() {
@@ -108,6 +158,8 @@ void EpubReaderActivity::loop() {
     finish();
     return;
   }
+
+  persistProgressIfNeeded(currentProgressSnapshot());
 
   if (automaticPageTurnActive) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
@@ -147,7 +199,7 @@ void EpubReaderActivity::loop() {
     const int bookProgressPercent = clampPercent(static_cast<int>(bookProgress + 0.5f));
     startActivityForResult(std::make_unique<EpubReaderMenuActivity>(
                                renderer, mappedInput, epub->getTitle(), currentPage, totalPages, bookProgressPercent,
-                               SETTINGS.orientation, !currentPageFootnotes.empty()),
+                               SETTINGS.orientation, !currentPageFootnotes.empty(), readerBookState.profile.enabled),
                            [this](const ActivityResult& result) {
                              // Always apply orientation change even if the menu was cancelled
                              const auto& menu = std::get<MenuResult>(result.data);
@@ -211,8 +263,10 @@ void EpubReaderActivity::loop() {
   }
 
   if (prevTriggered) {
+    recordManualPageTurn();
     pageTurn(false);
   } else {
+    recordManualPageTurn();
     pageTurn(true);
   }
 }
@@ -306,6 +360,22 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
                                }
                                requestUpdate();
                              });
+      break;
+    }
+    case EpubReaderMenuActivity::MenuAction::ADD_BOOKMARK: {
+      captureBookmark();
+      break;
+    }
+    case EpubReaderMenuActivity::MenuAction::BOOKMARKS: {
+      openBookmarks();
+      break;
+    }
+    case EpubReaderMenuActivity::MenuAction::READING_STATS: {
+      showReadingStats();
+      break;
+    }
+    case EpubReaderMenuActivity::MenuAction::TOGGLE_BOOK_PROFILE: {
+      toggleBookProfile();
       break;
     }
     case EpubReaderMenuActivity::MenuAction::GO_TO_PERCENT: {
@@ -419,9 +489,13 @@ void EpubReaderActivity::applyOrientation(const uint8_t orientation) {
       nextPageNumber = section->currentPage;
     }
 
-    // Persist the selection so the reader keeps the new orientation on next launch.
     SETTINGS.orientation = orientation;
-    SETTINGS.saveToFile();
+    if (readerBookState.profile.enabled) {
+      readerBookState.profile.settings.orientation = orientation;
+      persistReaderState();
+    } else {
+      SETTINGS.saveToFile();
+    }
 
     // Update renderer orientation to match the new logical coordinate system.
     ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
@@ -543,13 +617,42 @@ void EpubReaderActivity::render(RenderLock&& lock) {
                                   viewportHeight, SETTINGS.hyphenationEnabled, SETTINGS.embeddedStyle,
                                   SETTINGS.imageRendering)) {
       LOG_DBG("ERS", "Cache not found, building...");
+      struct IndexingProgressState {
+        EpubReaderActivity* activity;
+        Rect popupRect;
+        bool popupShown = false;
+        int lastPercent = -1;
+      } progressState{this, Rect(), false, -1};
+      const BuildProgressCallback progressCallback{
+          .ctx = &progressState, .fn = [](void* ctx, uint32_t current, uint32_t total) {
+            if (total == 0) {
+              return;
+            }
 
-      const auto popupFn = [this]() { GUI.drawPopup(renderer, tr(STR_INDEXING)); };
+            auto* state = static_cast<IndexingProgressState*>(ctx);
+            int percent = static_cast<int>((static_cast<uint64_t>(current) * 100ULL) / total);
+            if (percent < 0) {
+              percent = 0;
+            } else if (percent > 100) {
+              percent = 100;
+            }
+
+            if (!state->popupShown) {
+              state->popupRect = GUI.drawPopup(state->activity->renderer, tr(STR_INDEXING));
+              state->popupShown = true;
+            }
+            if (percent == state->lastPercent) {
+              return;
+            }
+
+            GUI.fillPopupProgress(state->activity->renderer, state->popupRect, percent);
+            state->lastPercent = percent;
+          }};
 
       if (!section->createSectionFile(SETTINGS.getReaderFontId(), SETTINGS.getReaderLineCompression(),
                                       SETTINGS.extraParagraphSpacing, SETTINGS.paragraphAlignment, viewportWidth,
                                       viewportHeight, SETTINGS.hyphenationEnabled, SETTINGS.embeddedStyle,
-                                      SETTINGS.imageRendering, popupFn)) {
+                                      SETTINGS.imageRendering, progressCallback)) {
         LOG_ERR("ERS", "Failed to persist page data to SD");
         section.reset();
         return;
@@ -636,7 +739,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     LOG_DBG("ERS", "Rendered page in %dms", millis() - start);
   }
   silentIndexNextChapterIfNeeded(viewportWidth, viewportHeight);
-  saveProgress(currentSpineIndex, section->currentPage, section->pageCount);
+  const ReaderProgressSnapshot snapshot = currentProgressSnapshot();
+  progressDebouncer.observe(snapshot);
+  persistProgressIfNeeded(snapshot);
 
   if (pendingScreenshot) {
     pendingScreenshot = false;
@@ -676,12 +781,12 @@ void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportW
   }
 }
 
-void EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
+bool EpubReaderActivity::saveProgress(const int spineIndex, const int currentPage, const int pageCount) {
   FsFile f;
   if (Storage.openFileForWrite("ERS", epub->getCachePath() + "/progress.bin", f)) {
     uint8_t data[6];
-    data[0] = currentSpineIndex & 0xFF;
-    data[1] = (currentSpineIndex >> 8) & 0xFF;
+    data[0] = spineIndex & 0xFF;
+    data[1] = (spineIndex >> 8) & 0xFF;
     data[2] = currentPage & 0xFF;
     data[3] = (currentPage >> 8) & 0xFF;
     data[4] = pageCount & 0xFF;
@@ -689,9 +794,40 @@ void EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
     f.write(data, 6);
     f.close();
     LOG_DBG("ERS", "Progress saved: Chapter %d, Page %d", spineIndex, currentPage);
+    return true;
   } else {
     LOG_ERR("ERS", "Could not save progress!");
   }
+  return false;
+}
+
+ReaderProgressSnapshot EpubReaderActivity::currentProgressSnapshot() const {
+  if (section) {
+    return {.chapterIndex = currentSpineIndex, .pageNumber = section->currentPage, .pageCount = section->pageCount};
+  }
+
+  return {.chapterIndex = currentSpineIndex, .pageNumber = nextPageNumber, .pageCount = cachedChapterTotalPageCount};
+}
+
+bool EpubReaderActivity::persistProgressIfNeeded(const ReaderProgressSnapshot& snapshot, const bool force) {
+  if (!epub) {
+    return false;
+  }
+
+  const unsigned long nowMs = millis();
+  if (!progressDebouncer.needsPersist(nowMs, force)) {
+    return false;
+  }
+
+  if (!saveProgress(snapshot.chapterIndex, snapshot.pageNumber, snapshot.pageCount)) {
+    return false;
+  }
+
+  progressDebouncer.markPersisted(snapshot, nowMs);
+  cachedSpineIndex = snapshot.chapterIndex;
+  cachedChapterTotalPageCount = snapshot.pageCount;
+  nextPageNumber = snapshot.pageNumber;
+  return true;
 }
 void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int orientedMarginTop,
                                         const int orientedMarginRight, const int orientedMarginBottom,
@@ -828,6 +964,249 @@ void EpubReaderActivity::renderStatusBar() const {
   }
 
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset);
+}
+
+void EpubReaderActivity::recordManualPageTurn() {
+  const unsigned long now = millis();
+  if (lastManualPageTurnAt != 0) {
+    const unsigned long delta = now - lastManualPageTurnAt;
+    if (delta >= minManualPageTurnMs && delta <= maxManualPageTurnMs) {
+      if (manualPageTurnSamples == 0) {
+        averageManualPageTurnMs = static_cast<float>(delta);
+      } else {
+        averageManualPageTurnMs = averageManualPageTurnMs * 0.75f + static_cast<float>(delta) * 0.25f;
+      }
+      if (manualPageTurnSamples < UINT16_MAX) {
+        manualPageTurnSamples++;
+      }
+    }
+  }
+  lastManualPageTurnAt = now;
+}
+
+bool EpubReaderActivity::persistReaderState() const {
+  if (!epub) {
+    return false;
+  }
+  return ReaderBookStateStore::save(epub->getCachePath(), readerBookState);
+}
+
+void EpubReaderActivity::applyBookProfileIfNeeded() { readerBookState.profile.applyToCurrentSettings(); }
+
+void EpubReaderActivity::restoreGlobalSettingsSnapshot() {
+  if (!hasGlobalSettingsSnapshot) {
+    return;
+  }
+  globalSettingsSnapshot.apply();
+}
+
+std::string EpubReaderActivity::getCurrentChapterTitle() const {
+  if (!epub) {
+    return "";
+  }
+
+  const int tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
+  if (tocIndex != -1) {
+    const auto tocItem = epub->getTocItem(tocIndex);
+    if (!tocItem.title.empty()) {
+      return tocItem.title;
+    }
+  }
+
+  return epub->getTitle();
+}
+
+std::string EpubReaderActivity::buildBookmarkLabel() const {
+  std::string label = getCurrentChapterTitle();
+  if (label.empty()) {
+    label = tr(STR_BOOKMARK);
+  }
+  label += " - ";
+  label +=
+      std::string(tr(STR_PAGE_LABEL)) + " " + std::to_string(section ? section->currentPage + 1 : nextPageNumber + 1);
+  return label;
+}
+
+void EpubReaderActivity::captureBookmark() {
+  if (!section) {
+    return;
+  }
+
+  const int currentPage = section->currentPage;
+  auto existing =
+      std::find_if(readerBookState.bookmarks.begin(), readerBookState.bookmarks.end(),
+                   [this, currentPage](const ReaderBookmark& bookmark) {
+                     return bookmark.chapterIndex == currentSpineIndex && bookmark.pageNumber == currentPage;
+                   });
+
+  ReaderBookmark bookmark{static_cast<uint16_t>(currentSpineIndex), static_cast<uint16_t>(currentPage),
+                          buildBookmarkLabel()};
+  if (existing != readerBookState.bookmarks.end()) {
+    *existing = bookmark;
+    if (existing != readerBookState.bookmarks.begin()) {
+      std::rotate(readerBookState.bookmarks.begin(), existing, existing + 1);
+    }
+  } else {
+    readerBookState.bookmarks.insert(readerBookState.bookmarks.begin(), std::move(bookmark));
+    if (readerBookState.bookmarks.size() > ReaderBookStateStore::MAX_BOOKMARKS) {
+      readerBookState.bookmarks.resize(ReaderBookStateStore::MAX_BOOKMARKS);
+    }
+  }
+
+  persistReaderState();
+  requestUpdate();
+}
+
+void EpubReaderActivity::openBookmarks() {
+  std::vector<ReaderBookmarkListItem> items;
+  items.reserve(readerBookState.bookmarks.size());
+  std::transform(readerBookState.bookmarks.begin(), readerBookState.bookmarks.end(), std::back_inserter(items),
+                 [this](const ReaderBookmark& bookmark) {
+                   return ReaderBookmarkListItem{bookmark.label,
+                                                 formatPageSubtitle(bookmark.chapterIndex, bookmark.pageNumber),
+                                                 bookmark.chapterIndex, bookmark.pageNumber};
+                 });
+
+  startActivityForResult(
+      std::make_unique<ReaderBookmarkSelectionActivity>(renderer, mappedInput, tr(STR_BOOKMARKS), std::move(items)),
+      [this](const ActivityResult& result) {
+        if (result.isCancelled) {
+          requestUpdate();
+          return;
+        }
+
+        const auto& jump = std::get<BookmarkJumpResult>(result.data);
+        if (jump.chapterIndex == currentSpineIndex && section) {
+          section->currentPage = jump.page;
+        } else {
+          RenderLock lock(*this);
+          currentSpineIndex = jump.chapterIndex;
+          nextPageNumber = jump.page;
+          section.reset();
+        }
+        requestUpdate();
+      });
+}
+
+void EpubReaderActivity::toggleBookProfile() {
+  if (readerBookState.profile.enabled) {
+    readerBookState.profile.enabled = false;
+    persistReaderState();
+
+    restoreGlobalSettingsSnapshot();
+    {
+      RenderLock lock(*this);
+      if (section) {
+        cachedSpineIndex = currentSpineIndex;
+        cachedChapterTotalPageCount = section->pageCount;
+        nextPageNumber = section->currentPage;
+      }
+      ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+      section.reset();
+    }
+    requestUpdate();
+    return;
+  }
+
+  readerBookState.profile.captureCurrentSettings();
+  persistReaderState();
+  requestUpdate();
+}
+
+bool EpubReaderActivity::getViewportSize(uint16_t& viewportWidth, uint16_t& viewportHeight) const {
+  if (!epub) {
+    return false;
+  }
+
+  int orientedMarginTop = 0;
+  int orientedMarginRight = 0;
+  int orientedMarginBottom = 0;
+  int orientedMarginLeft = 0;
+  renderer.getOrientedViewableTRBL(&orientedMarginTop, &orientedMarginRight, &orientedMarginBottom,
+                                   &orientedMarginLeft);
+  orientedMarginTop += SETTINGS.screenMargin;
+  orientedMarginLeft += SETTINGS.screenMargin;
+  orientedMarginRight += SETTINGS.screenMargin;
+  orientedMarginBottom +=
+      std::max(SETTINGS.screenMargin, static_cast<uint8_t>(UITheme::getInstance().getStatusBarHeight()));
+
+  viewportWidth = renderer.getScreenWidth() - orientedMarginLeft - orientedMarginRight;
+  viewportHeight = renderer.getScreenHeight() - orientedMarginTop - orientedMarginBottom;
+  return viewportWidth > 0 && viewportHeight > 0;
+}
+
+bool EpubReaderActivity::estimateBookPages(int& currentBookPage, int& totalBookPages) {
+  currentBookPage = 0;
+  totalBookPages = 0;
+  if (!epub) {
+    return false;
+  }
+
+  uint16_t viewportWidth = 0;
+  uint16_t viewportHeight = 0;
+  if (!getViewportSize(viewportWidth, viewportHeight)) {
+    return false;
+  }
+
+  const Rect popupRect = GUI.drawPopup(renderer, tr(STR_CALCULATING_STATS));
+  const int spineCount = epub->getSpineItemsCount();
+  for (int spineIndex = 0; spineIndex < spineCount; ++spineIndex) {
+    GUI.fillPopupProgress(renderer, popupRect, (spineIndex * 100) / std::max(1, spineCount));
+
+    Section bookSection(epub, spineIndex, renderer);
+    if (!bookSection.loadSectionFile(SETTINGS.getReaderFontId(), SETTINGS.getReaderLineCompression(),
+                                     SETTINGS.extraParagraphSpacing, SETTINGS.paragraphAlignment, viewportWidth,
+                                     viewportHeight, SETTINGS.hyphenationEnabled, SETTINGS.embeddedStyle,
+                                     SETTINGS.imageRendering)) {
+      if (!bookSection.createSectionFile(SETTINGS.getReaderFontId(), SETTINGS.getReaderLineCompression(),
+                                         SETTINGS.extraParagraphSpacing, SETTINGS.paragraphAlignment, viewportWidth,
+                                         viewportHeight, SETTINGS.hyphenationEnabled, SETTINGS.embeddedStyle,
+                                         SETTINGS.imageRendering)) {
+        return false;
+      }
+    }
+
+    if (spineIndex < currentSpineIndex) {
+      currentBookPage += bookSection.pageCount;
+    }
+    totalBookPages += bookSection.pageCount;
+  }
+
+  if (section) {
+    currentBookPage += section->currentPage + 1;
+  }
+  GUI.fillPopupProgress(renderer, popupRect, 100);
+  return totalBookPages > 0;
+}
+
+void EpubReaderActivity::showReadingStats() {
+  std::vector<std::string> lines;
+  lines.reserve(3);
+
+  if (averageManualPageTurnMs <= 0.0f || manualPageTurnSamples == 0) {
+    lines.push_back(tr(STR_ETA_NOT_READY));
+  } else {
+    const int chapterRemainingPages = std::max(0, section ? (section->pageCount - (section->currentPage + 1)) : 0);
+    const unsigned long chapterEtaMs =
+        static_cast<unsigned long>(averageManualPageTurnMs * static_cast<float>(chapterRemainingPages));
+    lines.push_back(std::string(tr(STR_CHAPTER_ETA)) + ": " + formatDurationMs(chapterEtaMs));
+
+    int currentBookPage = 0;
+    int totalBookPages = 0;
+    if (estimateBookPages(currentBookPage, totalBookPages)) {
+      const int bookRemainingPages = std::max(0, totalBookPages - currentBookPage);
+      const unsigned long bookEtaMs =
+          static_cast<unsigned long>(averageManualPageTurnMs * static_cast<float>(bookRemainingPages));
+      lines.push_back(std::string(tr(STR_BOOK_ETA)) + ": " + formatDurationMs(bookEtaMs));
+    }
+
+    lines.push_back(std::string(tr(STR_READING_PACE)) + ": " +
+                    formatDurationMs(static_cast<unsigned long>(averageManualPageTurnMs)) + "/" + tr(STR_PAGE_LABEL));
+  }
+
+  startActivityForResult(
+      std::make_unique<ReaderStatsActivity>(renderer, mappedInput, tr(STR_READING_STATS), std::move(lines)),
+      [this](const ActivityResult&) { requestUpdate(); });
 }
 
 void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool savePosition) {

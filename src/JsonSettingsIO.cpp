@@ -15,6 +15,20 @@
 #include "SettingsList.h"
 #include "WifiCredentialStore.h"
 
+namespace {
+bool writeJsonIfChanged(const char* moduleName, const char* path, const String& json) {
+  if (Storage.exists(path)) {
+    const String current = Storage.readFile(path);
+    if (current.length() == json.length() && current == json) {
+      LOG_DBG(moduleName, "Skipping unchanged JSON write: %s", path);
+      return true;
+    }
+  }
+
+  return Storage.writeFile(path, json);
+}
+}  // namespace
+
 // Convert legacy settings.
 void applyLegacyStatusBarSettings(CrossPointSettings& settings) {
   switch (static_cast<CrossPointSettings::STATUS_BAR_MODE>(settings.statusBar)) {
@@ -75,7 +89,7 @@ bool JsonSettingsIO::saveState(const CrossPointState& s, const char* path) {
 
   String json;
   serializeJson(doc, json);
-  return Storage.writeFile(path, json);
+  return writeJsonIfChanged("CPS", path, json);
 }
 
 bool JsonSettingsIO::loadState(CrossPointState& s, const char* json) {
@@ -123,7 +137,7 @@ bool JsonSettingsIO::saveSettings(const CrossPointSettings& s, const char* path)
 
   String json;
   serializeJson(doc, json);
-  return Storage.writeFile(path, json);
+  return writeJsonIfChanged("CPS", path, json);
 }
 
 bool JsonSettingsIO::loadSettings(CrossPointSettings& s, const char* json, bool* needsResave) {
@@ -216,7 +230,7 @@ bool JsonSettingsIO::saveKOReader(const KOReaderCredentialStore& store, const ch
 
   String json;
   serializeJson(doc, json);
-  return Storage.writeFile(path, json);
+  return writeJsonIfChanged("KRS", path, json);
 }
 
 bool JsonSettingsIO::loadKOReader(KOReaderCredentialStore& store, const char* json, bool* needsResave) {
@@ -326,6 +340,9 @@ bool JsonSettingsIO::loadRecentBooks(RecentBooksStore& store, const char* json) 
     book.title = obj["title"] | std::string("");
     book.author = obj["author"] | std::string("");
     book.coverBmpPath = obj["coverBmpPath"] | std::string("");
+    if (book.title.empty()) {
+      book.title = RecentBooksStore::fallbackTitleForPath(book.path);
+    }
     store.recentBooks.push_back(book);
   }
 

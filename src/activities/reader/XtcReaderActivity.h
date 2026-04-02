@@ -9,6 +9,7 @@
 
 #include <Xtc.h>
 
+#include "ReaderProgressDebouncer.h"
 #include "activities/Activity.h"
 
 class XtcReaderActivity final : public Activity {
@@ -16,9 +17,12 @@ class XtcReaderActivity final : public Activity {
 
   uint32_t currentPage = 0;
   int pagesUntilFullRefresh = 0;
+  ReaderProgressDebouncer progressDebouncer;
 
   void renderPage();
-  void saveProgress() const;
+  bool saveProgress() const;
+  bool persistProgressIfNeeded(bool force = false);
+  ReaderProgressSnapshot currentProgressSnapshot() const;
   void loadProgress();
 
  public:

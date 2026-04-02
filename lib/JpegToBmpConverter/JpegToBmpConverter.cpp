@@ -8,10 +8,24 @@
 #include <cstring>
 
 #include "BitmapHelpers.h"
+#include "ZipFile.h"
+
+namespace {
+struct JpegInputSource {
+  void* ctx = nullptr;
+  int (*read)(void* ctx, void* buf, size_t count) = nullptr;
+};
+
+int readJpegFromFsFile(void* ctx, void* buf, const size_t count) { return static_cast<FsFile*>(ctx)->read(buf, count); }
+
+int readJpegFromZipEntry(void* ctx, void* buf, const size_t count) {
+  return static_cast<ZipEntryInput*>(ctx)->read(buf, count);
+}
+}  // namespace
 
 // Context structure for picojpeg callback
 struct JpegReadContext {
-  FsFile& file;
+  JpegInputSource input;
   uint8_t buffer[512];
   size_t bufferPos;
   size_t bufferFilled;
@@ -171,13 +185,14 @@ unsigned char JpegToBmpConverter::jpegReadCallback(unsigned char* pBuf, const un
                                                    unsigned char* pBytes_actually_read, void* pCallback_data) {
   auto* context = static_cast<JpegReadContext*>(pCallback_data);
 
-  if (!context || !context->file) {
+  if (!context || !context->input.ctx || !context->input.read) {
     return PJPG_STREAM_READ_ERROR;
   }
 
   // Check if we need to refill our context buffer
   if (context->bufferPos >= context->bufferFilled) {
-    context->bufferFilled = context->file.read(context->buffer, sizeof(context->buffer));
+    const int bytesRead = context->input.read(context->input.ctx, context->buffer, sizeof(context->buffer));
+    context->bufferFilled = bytesRead > 0 ? static_cast<size_t>(bytesRead) : 0;
     context->bufferPos = 0;
 
     if (context->bufferFilled == 0) {
@@ -198,13 +213,15 @@ unsigned char JpegToBmpConverter::jpegReadCallback(unsigned char* pBuf, const un
   return 0;  // Success
 }
 
-// Internal implementation with configurable target size and bit depth
-bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bmpOut, int targetWidth, int targetHeight,
-                                                     bool oneBit, bool crop) {
+bool JpegToBmpConverter::jpegStreamToBmpStreamInternal(void* inputCtx,
+                                                       int (*readFn)(void* ctx, void* buf, size_t count), Print& bmpOut,
+                                                       const int targetWidth, const int targetHeight, const bool oneBit,
+                                                       const bool crop) {
   LOG_DBG("JPG", "Converting JPEG to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
 
   // Setup context for picojpeg callback
-  JpegReadContext context = {.file = jpegFile, .bufferPos = 0, .bufferFilled = 0};
+  const JpegInputSource input = {.ctx = inputCtx, .read = readFn};
+  JpegReadContext context = {.input = input, .bufferPos = 0, .bufferFilled = 0};
 
   // Initialize picojpeg decoder
   pjpeg_image_info_t imageInfo;
@@ -557,9 +574,25 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   return true;
 }
 
+// Internal implementation with configurable target size and bit depth
+bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bmpOut, const int targetWidth,
+                                                     const int targetHeight, const bool oneBit, const bool crop) {
+  return jpegStreamToBmpStreamInternal(&jpegFile, readJpegFromFsFile, bmpOut, targetWidth, targetHeight, oneBit, crop);
+}
+
+bool JpegToBmpConverter::jpegInputToBmpStreamInternal(ZipEntryInput& jpegInput, Print& bmpOut, const int targetWidth,
+                                                      const int targetHeight, const bool oneBit, const bool crop) {
+  return jpegStreamToBmpStreamInternal(&jpegInput, readJpegFromZipEntry, bmpOut, targetWidth, targetHeight, oneBit,
+                                       crop);
+}
+
 // Core function: Convert JPEG file to 2-bit BMP (uses default target size)
 bool JpegToBmpConverter::jpegFileToBmpStream(FsFile& jpegFile, Print& bmpOut, bool crop) {
   return jpegFileToBmpStreamInternal(jpegFile, bmpOut, TARGET_MAX_WIDTH, TARGET_MAX_HEIGHT, false, crop);
+}
+
+bool JpegToBmpConverter::jpegInputToBmpStream(ZipEntryInput& jpegInput, Print& bmpOut, bool crop) {
+  return jpegInputToBmpStreamInternal(jpegInput, bmpOut, TARGET_MAX_WIDTH, TARGET_MAX_HEIGHT, false, crop);
 }
 
 // Convert with custom target size (for thumbnails, 2-bit)
@@ -568,8 +601,18 @@ bool JpegToBmpConverter::jpegFileToBmpStreamWithSize(FsFile& jpegFile, Print& bm
   return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, false);
 }
 
+bool JpegToBmpConverter::jpegInputToBmpStreamWithSize(ZipEntryInput& jpegInput, Print& bmpOut, int targetMaxWidth,
+                                                      int targetMaxHeight) {
+  return jpegInputToBmpStreamInternal(jpegInput, bmpOut, targetMaxWidth, targetMaxHeight, false);
+}
+
 // Convert to 1-bit BMP (black and white only, no grays) for fast home screen rendering
 bool JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(FsFile& jpegFile, Print& bmpOut, int targetMaxWidth,
                                                          int targetMaxHeight) {
   return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, true, true);
+}
+
+bool JpegToBmpConverter::jpegInputTo1BitBmpStreamWithSize(ZipEntryInput& jpegInput, Print& bmpOut, int targetMaxWidth,
+                                                          int targetMaxHeight) {
+  return jpegInputToBmpStreamInternal(jpegInput, bmpOut, targetMaxWidth, targetMaxHeight, true, true);
 }

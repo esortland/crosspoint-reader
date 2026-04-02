@@ -22,5 +22,7 @@ class StatusBarSettingsActivity final : public Activity {
 
   int selectedIndex = 0;
 
+  bool isBookBarWithChapterPagesPresetActive() const;
+  void applyBookBarWithChapterPagesPreset() const;
   void handleSelection();
 };

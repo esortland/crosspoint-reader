@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "BitmapHelpers.h"
+#include "ZipFile.h"
 
 // ============================================================================
 // IMAGE PROCESSING OPTIONS - Same as JpegToBmpConverter for consistency
@@ -52,6 +53,12 @@ inline uint8_t paethPredictor(uint8_t a, uint8_t b, uint8_t c) {
 }
 
 namespace {
+struct PngInputSource {
+  void* ctx = nullptr;
+  int (*read)(void* ctx, void* buf, size_t count) = nullptr;
+  bool (*skip)(void* ctx, size_t count) = nullptr;
+};
+
 // PNG constants
 uint8_t PNG_SIGNATURE[8] = {137, 80, 78, 71, 13, 10, 26, 10};
 
@@ -73,10 +80,41 @@ enum PngFilter : uint8_t {
   PNG_FILTER_PAETH = 4,
 };
 
+int readPngFromFsFile(void* ctx, void* buf, const size_t count) { return static_cast<FsFile*>(ctx)->read(buf, count); }
+
+bool skipPngInFsFile(void* ctx, const size_t count) { return static_cast<FsFile*>(ctx)->seekCur(count); }
+
+int readPngFromZipEntry(void* ctx, void* buf, const size_t count) {
+  return static_cast<ZipEntryInput*>(ctx)->read(buf, count);
+}
+
+bool skipPngInZipEntry(void* ctx, const size_t count) { return static_cast<ZipEntryInput*>(ctx)->skip(count); }
+
+bool readExact(const PngInputSource& input, void* buf, const size_t count) {
+  if (!input.ctx || !input.read || !buf) {
+    return false;
+  }
+
+  auto* out = static_cast<uint8_t*>(buf);
+  size_t totalRead = 0;
+  while (totalRead < count) {
+    const int bytesRead = input.read(input.ctx, out + totalRead, count - totalRead);
+    if (bytesRead <= 0) {
+      return false;
+    }
+    totalRead += static_cast<size_t>(bytesRead);
+  }
+  return true;
+}
+
+bool skipBytes(const PngInputSource& input, const size_t count) {
+  return count == 0 || (input.ctx && input.skip && input.skip(input.ctx, count));
+}
+
 // Read a big-endian 32-bit value from file
-bool readBE32(FsFile& file, uint32_t& value) {
+bool readBE32(const PngInputSource& input, uint32_t& value) {
   uint8_t buf[4];
-  if (file.read(buf, 4) != 4) return false;
+  if (!readExact(input, buf, sizeof(buf))) return false;
   value = (static_cast<uint32_t>(buf[0]) << 24) | (static_cast<uint32_t>(buf[1]) << 16) |
           (static_cast<uint32_t>(buf[2]) << 8) | buf[3];
   return true;
@@ -178,7 +216,7 @@ void writeBmpHeader2bit(Print& bmpOut, const int width, const int height) {
 // IMPORTANT: reader must be the first field - the uzlib callback casts uzlib_uncomp* to PngDecodeContext*
 struct PngDecodeContext {
   InflateReader reader;  // Must be first — callback casts uzlib_uncomp* to PngDecodeContext*
-  FsFile* file;
+  PngInputSource input;
 
   // PNG image properties
   uint32_t width;
@@ -209,10 +247,10 @@ struct PngDecodeContext {
 static bool findNextIdatChunk(PngDecodeContext& ctx) {
   while (true) {
     uint32_t chunkLen;
-    if (!readBE32(*ctx.file, chunkLen)) return false;
+    if (!readBE32(ctx.input, chunkLen)) return false;
 
     uint8_t chunkType[4];
-    if (ctx.file->read(chunkType, 4) != 4) return false;
+    if (!readExact(ctx.input, chunkType, sizeof(chunkType))) return false;
 
     if (memcmp(chunkType, "IDAT", 4) == 0) {
       ctx.chunkBytesRemaining = chunkLen;
@@ -220,8 +258,7 @@ static bool findNextIdatChunk(PngDecodeContext& ctx) {
     }
 
     // Skip this chunk's data + 4-byte CRC
-    // Use seek to skip efficiently
-    if (!ctx.file->seekCur(chunkLen + 4)) return false;
+    if (!skipBytes(ctx.input, chunkLen + 4)) return false;
 
     // If we hit IEND, there are no more chunks
     if (memcmp(chunkType, "IEND", 4) == 0) {
@@ -238,7 +275,7 @@ static int pngIdatReadCallback(uzlib_uncomp* uncomp) {
 
   // Skip 4-byte CRC and find next IDAT chunk when current chunk is exhausted
   while (ctx->chunkBytesRemaining == 0) {
-    if (!ctx->file->seekCur(4)) {  // skip 4-byte CRC of previous IDAT
+    if (!skipBytes(ctx->input, 4)) {  // skip 4-byte CRC of previous IDAT
       ctx->idatFinished = true;
       return -1;
     }
@@ -252,7 +289,7 @@ static int pngIdatReadCallback(uzlib_uncomp* uncomp) {
   size_t toRead = sizeof(ctx->readBuf);
   if (toRead > ctx->chunkBytesRemaining) toRead = ctx->chunkBytesRemaining;
 
-  int bytesRead = ctx->file->read(ctx->readBuf, toRead);
+  const int bytesRead = ctx->input.read ? ctx->input.read(ctx->input.ctx, ctx->readBuf, toRead) : -1;
   if (bytesRead <= 0) {
     ctx->idatFinished = true;
     return -1;
@@ -396,32 +433,32 @@ static void convertScanlineToGray(const PngDecodeContext& ctx, uint8_t* grayRow)
   }
 }
 
-bool PngToBmpConverter::pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetWidth, int targetHeight,
-                                                   bool oneBit, bool crop) {
+bool pngToBmpStreamInternal(const PngInputSource& input, Print& bmpOut, const int targetWidth, const int targetHeight,
+                            const bool oneBit, const bool crop) {
   LOG_DBG("PNG", "Converting PNG to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
 
   // Verify PNG signature
   uint8_t sig[8];
-  if (pngFile.read(sig, 8) != 8 || memcmp(sig, PNG_SIGNATURE, 8) != 0) {
+  if (!readExact(input, sig, sizeof(sig)) || memcmp(sig, PNG_SIGNATURE, sizeof(sig)) != 0) {
     LOG_ERR("PNG", "Invalid PNG signature");
     return false;
   }
 
   // Read IHDR chunk
   uint32_t ihdrLen;
-  if (!readBE32(pngFile, ihdrLen)) return false;
+  if (!readBE32(input, ihdrLen)) return false;
 
   uint8_t ihdrType[4];
-  if (pngFile.read(ihdrType, 4) != 4 || memcmp(ihdrType, "IHDR", 4) != 0) {
+  if (!readExact(input, ihdrType, sizeof(ihdrType)) || memcmp(ihdrType, "IHDR", sizeof(ihdrType)) != 0) {
     LOG_ERR("PNG", "Missing IHDR chunk");
     return false;
   }
 
   uint32_t width, height;
-  if (!readBE32(pngFile, width) || !readBE32(pngFile, height)) return false;
+  if (!readBE32(input, width) || !readBE32(input, height)) return false;
 
   uint8_t ihdrRest[5];
-  if (pngFile.read(ihdrRest, 5) != 5) return false;
+  if (!readExact(input, ihdrRest, sizeof(ihdrRest))) return false;
 
   uint8_t bitDepth = ihdrRest[0];
   uint8_t colorType = ihdrRest[1];
@@ -430,7 +467,7 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOu
   uint8_t interlace = ihdrRest[4];
 
   // Skip IHDR CRC
-  pngFile.seekCur(4);
+  if (!skipBytes(input, 4)) return false;
 
   LOG_DBG("PNG", "Image: %ux%u, depth=%u, color=%u, interlace=%u", width, height, bitDepth, colorType, interlace);
 
@@ -500,7 +537,7 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOu
 
   // Initialize decode context
   PngDecodeContext ctx = {};
-  ctx.file = &pngFile;
+  ctx.input = input;
   ctx.width = width;
   ctx.height = height;
   ctx.bitDepth = bitDepth;
@@ -524,20 +561,20 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOu
   bool foundIdat = false;
   while (!foundIdat) {
     uint32_t chunkLen;
-    if (!readBE32(pngFile, chunkLen)) break;
+    if (!readBE32(input, chunkLen)) break;
 
     uint8_t chunkType[4];
-    if (pngFile.read(chunkType, 4) != 4) break;
+    if (!readExact(input, chunkType, sizeof(chunkType))) break;
 
     if (memcmp(chunkType, "PLTE", 4) == 0) {
       int entries = chunkLen / 3;
       if (entries > 256) entries = 256;
       ctx.paletteSize = entries;
-      size_t palBytes = entries * 3;
-      pngFile.read(ctx.palette, palBytes);
+      const size_t palBytes = entries * 3;
+      if (!readExact(input, ctx.palette, palBytes)) break;
       // Skip any remaining palette data
-      if (chunkLen > palBytes) pngFile.seekCur(chunkLen - palBytes);
-      pngFile.seekCur(4);  // CRC
+      if (chunkLen > palBytes && !skipBytes(input, chunkLen - palBytes)) break;
+      if (!skipBytes(input, 4)) break;  // CRC
     } else if (memcmp(chunkType, "IDAT", 4) == 0) {
       ctx.chunkBytesRemaining = chunkLen;
       foundIdat = true;
@@ -545,7 +582,7 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOu
       break;
     } else {
       // Skip unknown chunk
-      pngFile.seekCur(chunkLen + 4);
+      if (!skipBytes(input, chunkLen + 4)) break;
     }
   }
 
@@ -825,12 +862,38 @@ bool PngToBmpConverter::pngFileToBmpStream(FsFile& pngFile, Print& bmpOut, bool 
   return pngFileToBmpStreamInternal(pngFile, bmpOut, TARGET_MAX_WIDTH, TARGET_MAX_HEIGHT, false, crop);
 }
 
+bool PngToBmpConverter::pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetWidth, int targetHeight,
+                                                   bool oneBit, bool crop) {
+  const PngInputSource input = {.ctx = &pngFile, .read = readPngFromFsFile, .skip = skipPngInFsFile};
+  return pngToBmpStreamInternal(input, bmpOut, targetWidth, targetHeight, oneBit, crop);
+}
+
+bool PngToBmpConverter::pngInputToBmpStreamInternal(ZipEntryInput& pngInput, Print& bmpOut, int targetWidth,
+                                                    int targetHeight, bool oneBit, bool crop) {
+  const PngInputSource input = {.ctx = &pngInput, .read = readPngFromZipEntry, .skip = skipPngInZipEntry};
+  return pngToBmpStreamInternal(input, bmpOut, targetWidth, targetHeight, oneBit, crop);
+}
+
+bool PngToBmpConverter::pngInputToBmpStream(ZipEntryInput& pngInput, Print& bmpOut, bool crop) {
+  return pngInputToBmpStreamInternal(pngInput, bmpOut, TARGET_MAX_WIDTH, TARGET_MAX_HEIGHT, false, crop);
+}
+
 bool PngToBmpConverter::pngFileToBmpStreamWithSize(FsFile& pngFile, Print& bmpOut, int targetMaxWidth,
                                                    int targetMaxHeight) {
   return pngFileToBmpStreamInternal(pngFile, bmpOut, targetMaxWidth, targetMaxHeight, false);
 }
 
+bool PngToBmpConverter::pngInputToBmpStreamWithSize(ZipEntryInput& pngInput, Print& bmpOut, int targetMaxWidth,
+                                                    int targetMaxHeight) {
+  return pngInputToBmpStreamInternal(pngInput, bmpOut, targetMaxWidth, targetMaxHeight, false);
+}
+
 bool PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(FsFile& pngFile, Print& bmpOut, int targetMaxWidth,
                                                        int targetMaxHeight) {
   return pngFileToBmpStreamInternal(pngFile, bmpOut, targetMaxWidth, targetMaxHeight, true, true);
+}
+
+bool PngToBmpConverter::pngInputTo1BitBmpStreamWithSize(ZipEntryInput& pngInput, Print& bmpOut, int targetMaxWidth,
+                                                        int targetMaxHeight) {
+  return pngInputToBmpStreamInternal(pngInput, bmpOut, targetMaxWidth, targetMaxHeight, true, true);
 }

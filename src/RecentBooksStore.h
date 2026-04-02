@@ -29,6 +29,7 @@ class RecentBooksStore {
 
   // Get singleton instance
   static RecentBooksStore& getInstance() { return instance; }
+  static std::string fallbackTitleForPath(const std::string& path);
 
   // Add a book to the recent list (moves to front if already exists)
   void addBook(const std::string& path, const std::string& title, const std::string& author,

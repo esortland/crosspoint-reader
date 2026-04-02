@@ -15,10 +15,26 @@ constexpr uint8_t RECENT_BOOKS_FILE_VERSION = 3;
 constexpr char RECENT_BOOKS_FILE_BIN[] = "/.crosspoint/recent.bin";
 constexpr char RECENT_BOOKS_FILE_JSON[] = "/.crosspoint/recent.json";
 constexpr char RECENT_BOOKS_FILE_BAK[] = "/.crosspoint/recent.bin.bak";
-constexpr int MAX_RECENT_BOOKS = 10;
+constexpr int MAX_RECENT_BOOKS = 100;
+
+std::string normalizedTitleForRecent(const std::string& path, const std::string& title) {
+  return title.empty() ? RecentBooksStore::fallbackTitleForPath(path) : title;
+}
 }  // namespace
 
 RecentBooksStore RecentBooksStore::instance;
+
+std::string RecentBooksStore::fallbackTitleForPath(const std::string& path) {
+  if (path.empty()) {
+    return "";
+  }
+
+  const size_t lastSlash = path.find_last_of('/');
+  if (lastSlash == std::string::npos) {
+    return path;
+  }
+  return path.substr(lastSlash + 1);
+}
 
 void RecentBooksStore::addBook(const std::string& path, const std::string& title, const std::string& author,
                                const std::string& coverBmpPath) {
@@ -30,7 +46,7 @@ void RecentBooksStore::addBook(const std::string& path, const std::string& title
   }
 
   // Add to front
-  recentBooks.insert(recentBooks.begin(), {path, title, author, coverBmpPath});
+  recentBooks.insert(recentBooks.begin(), {path, normalizedTitleForRecent(path, title), author, coverBmpPath});
 
   // Trim to max size
   if (recentBooks.size() > MAX_RECENT_BOOKS) {
@@ -46,7 +62,7 @@ void RecentBooksStore::updateBook(const std::string& path, const std::string& ti
       std::find_if(recentBooks.begin(), recentBooks.end(), [&](const RecentBook& book) { return book.path == path; });
   if (it != recentBooks.end()) {
     RecentBook& book = *it;
-    book.title = title;
+    book.title = normalizedTitleForRecent(path, title);
     book.author = author;
     book.coverBmpPath = coverBmpPath;
     saveToFile();
@@ -59,11 +75,7 @@ bool RecentBooksStore::saveToFile() const {
 }
 
 RecentBook RecentBooksStore::getDataFromBook(std::string path) const {
-  std::string lastBookFileName = "";
-  const size_t lastSlash = path.find_last_of('/');
-  if (lastSlash != std::string::npos) {
-    lastBookFileName = path.substr(lastSlash + 1);
-  }
+  const std::string lastBookFileName = fallbackTitleForPath(path);
 
   LOG_DBG("RBS", "Loading recent book: %s", path.c_str());
 
@@ -73,17 +85,17 @@ RecentBook RecentBooksStore::getDataFromBook(std::string path) const {
   if (FsHelpers::hasEpubExtension(lastBookFileName)) {
     Epub epub(path, "/.crosspoint");
     epub.load(false, true);
-    return RecentBook{path, epub.getTitle(), epub.getAuthor(), epub.getThumbBmpPath()};
+    return RecentBook{path, normalizedTitleForRecent(path, epub.getTitle()), epub.getAuthor(), epub.getThumbBmpPath()};
   } else if (FsHelpers::hasXtcExtension(lastBookFileName)) {
     // Handle XTC file
     Xtc xtc(path, "/.crosspoint");
     if (xtc.load()) {
-      return RecentBook{path, xtc.getTitle(), xtc.getAuthor(), xtc.getThumbBmpPath()};
+      return RecentBook{path, normalizedTitleForRecent(path, xtc.getTitle()), xtc.getAuthor(), xtc.getThumbBmpPath()};
     }
   } else if (FsHelpers::hasTxtExtension(lastBookFileName) || FsHelpers::hasMarkdownExtension(lastBookFileName)) {
     return RecentBook{path, lastBookFileName, "", ""};
   }
-  return RecentBook{path, "", "", ""};
+  return RecentBook{path, fallbackTitleForPath(path), "", ""};
 }
 
 bool RecentBooksStore::loadFromFile() {
@@ -144,7 +156,7 @@ bool RecentBooksStore::loadFromBinaryFile() {
 
     recentBooks.clear();
     recentBooks.reserve(count);
-    uint8_t omitted = 0;
+    uint8_t backfilled = 0;
 
     for (uint8_t i = 0; i < count; i++) {
       std::string path, title, author, coverBmpPath;
@@ -153,21 +165,15 @@ bool RecentBooksStore::loadFromBinaryFile() {
       serialization::readString(inputFile, author);
       serialization::readString(inputFile, coverBmpPath);
 
-      // Omit books with missing title (e.g. saved before metadata was available)
-      if (title.empty()) {
-        omitted++;
-        continue;
+      const std::string normalizedTitle = normalizedTitleForRecent(path, title);
+      if (normalizedTitle != title) {
+        backfilled++;
       }
 
-      recentBooks.push_back({path, title, author, coverBmpPath});
+      recentBooks.push_back({path, normalizedTitle, author, coverBmpPath});
     }
 
-    if (omitted > 0) {
-      inputFile.close();
-      saveToFile();
-      LOG_DBG("RBS", "Omitted %u recent book(s) with missing title", omitted);
-      return true;
-    }
+    LOG_DBG("RBS", "Backfilled %u recent book(s) with fallback titles", backfilled);
   } else {
     LOG_ERR("RBS", "Deserialization failed: Unknown version %u", version);
     inputFile.close();

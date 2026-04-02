@@ -11,13 +11,11 @@
 #include "fontIds.h"
 
 namespace {
-constexpr int MENU_ITEMS = 6;
-const StrId menuNames[MENU_ITEMS] = {StrId::STR_CHAPTER_PAGE_COUNT,
-                                     StrId::STR_BOOK_PROGRESS_PERCENTAGE,
-                                     StrId::STR_PROGRESS_BAR,
-                                     StrId::STR_PROGRESS_BAR_THICKNESS,
-                                     StrId::STR_TITLE,
-                                     StrId::STR_BATTERY};
+constexpr int MENU_ITEMS = 7;
+const StrId menuNames[MENU_ITEMS] = {
+    StrId::STR_PRESET,       StrId::STR_CHAPTER_PAGE_COUNT,     StrId::STR_BOOK_PROGRESS_PERCENTAGE,
+    StrId::STR_PROGRESS_BAR, StrId::STR_PROGRESS_BAR_THICKNESS, StrId::STR_TITLE,
+    StrId::STR_BATTERY};
 constexpr int PROGRESS_BAR_ITEMS = 3;
 const StrId progressBarNames[PROGRESS_BAR_ITEMS] = {StrId::STR_BOOK, StrId::STR_CHAPTER, StrId::STR_HIDE};
 
@@ -32,6 +30,20 @@ const int widthMargin = 10;
 const int verticalPreviewPadding = 50;
 const int verticalPreviewTextPadding = 40;
 }  // namespace
+
+bool StatusBarSettingsActivity::isBookBarWithChapterPagesPresetActive() const {
+  return SETTINGS.statusBarChapterPageCount && !SETTINGS.statusBarBookProgressPercentage &&
+         SETTINGS.statusBarProgressBar == CrossPointSettings::STATUS_BAR_PROGRESS_BAR::BOOK_PROGRESS &&
+         SETTINGS.statusBarTitle == CrossPointSettings::STATUS_BAR_TITLE::CHAPTER_TITLE && SETTINGS.statusBarBattery;
+}
+
+void StatusBarSettingsActivity::applyBookBarWithChapterPagesPreset() const {
+  SETTINGS.statusBarChapterPageCount = 1;
+  SETTINGS.statusBarBookProgressPercentage = 0;
+  SETTINGS.statusBarProgressBar = CrossPointSettings::STATUS_BAR_PROGRESS_BAR::BOOK_PROGRESS;
+  SETTINGS.statusBarTitle = CrossPointSettings::STATUS_BAR_TITLE::CHAPTER_TITLE;
+  SETTINGS.statusBarBattery = 1;
+}
 
 void StatusBarSettingsActivity::onEnter() {
   Activity::onEnter();
@@ -92,22 +104,24 @@ void StatusBarSettingsActivity::loop() {
 
 void StatusBarSettingsActivity::handleSelection() {
   if (selectedIndex == 0) {
+    applyBookBarWithChapterPagesPreset();
+  } else if (selectedIndex == 1) {
     // Chapter Page Count
     SETTINGS.statusBarChapterPageCount = (SETTINGS.statusBarChapterPageCount + 1) % 2;
-  } else if (selectedIndex == 1) {
+  } else if (selectedIndex == 2) {
     // Book Progress %
     SETTINGS.statusBarBookProgressPercentage = (SETTINGS.statusBarBookProgressPercentage + 1) % 2;
-  } else if (selectedIndex == 2) {
+  } else if (selectedIndex == 3) {
     // Progress Bar
     SETTINGS.statusBarProgressBar = (SETTINGS.statusBarProgressBar + 1) % PROGRESS_BAR_ITEMS;
-  } else if (selectedIndex == 3) {
+  } else if (selectedIndex == 4) {
     // Progress Bar Thickness
     SETTINGS.statusBarProgressBarThickness =
         (SETTINGS.statusBarProgressBarThickness + 1) % PROGRESS_BAR_THICKNESS_ITEMS;
-  } else if (selectedIndex == 4) {
+  } else if (selectedIndex == 5) {
     // Chapter Title
     SETTINGS.statusBarTitle = (SETTINGS.statusBarTitle + 1) % TITLE_ITEMS;
-  } else if (selectedIndex == 5) {
+  } else if (selectedIndex == 6) {
     // Show Battery
     SETTINGS.statusBarBattery = (SETTINGS.statusBarBattery + 1) % 2;
   }
@@ -132,16 +146,18 @@ void StatusBarSettingsActivity::render(RenderLock&&) {
       [this](int index) {
         // Draw status for each setting
         if (index == 0) {
-          return SETTINGS.statusBarChapterPageCount ? tr(STR_SHOW) : tr(STR_HIDE);
+          return isBookBarWithChapterPagesPresetActive() ? tr(STR_BOOK_BAR_CHAPTER_PAGES) : tr(STR_CUSTOM);
         } else if (index == 1) {
-          return SETTINGS.statusBarBookProgressPercentage ? tr(STR_SHOW) : tr(STR_HIDE);
+          return SETTINGS.statusBarChapterPageCount ? tr(STR_SHOW) : tr(STR_HIDE);
         } else if (index == 2) {
-          return I18N.get(progressBarNames[SETTINGS.statusBarProgressBar]);
+          return SETTINGS.statusBarBookProgressPercentage ? tr(STR_SHOW) : tr(STR_HIDE);
         } else if (index == 3) {
-          return I18N.get(progressBarThicknessNames[SETTINGS.statusBarProgressBarThickness]);
+          return I18N.get(progressBarNames[SETTINGS.statusBarProgressBar]);
         } else if (index == 4) {
-          return I18N.get(titleNames[SETTINGS.statusBarTitle]);
+          return I18N.get(progressBarThicknessNames[SETTINGS.statusBarProgressBarThickness]);
         } else if (index == 5) {
+          return I18N.get(titleNames[SETTINGS.statusBarTitle]);
+        } else if (index == 6) {
           return SETTINGS.statusBarBattery ? tr(STR_SHOW) : tr(STR_HIDE);
         } else {
           return tr(STR_HIDE);

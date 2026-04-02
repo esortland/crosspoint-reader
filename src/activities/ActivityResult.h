@@ -50,8 +50,13 @@ struct FootnoteResult {
   std::string href;
 };
 
+struct BookmarkJumpResult {
+  int chapterIndex = 0;
+  int page = 0;
+};
+
 using ResultVariant = std::variant<std::monostate, WifiResult, KeyboardResult, MenuResult, ChapterResult, PercentResult,
-                                   PageResult, SyncResult, NetworkModeResult, FootnoteResult>;
+                                   PageResult, SyncResult, NetworkModeResult, FootnoteResult, BookmarkJumpResult>;
 
 struct ActivityResult {
   bool isCancelled = false;

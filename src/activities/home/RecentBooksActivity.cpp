@@ -27,6 +27,15 @@ void RecentBooksActivity::loadRecentBooks() {
     }
     recentBooks.push_back(book);
   }
+
+  std::sort(recentBooks.begin(), recentBooks.end(), [](const RecentBook& lhs, const RecentBook& rhs) {
+    const std::string leftTitle = lhs.title.empty() ? lhs.path : lhs.title;
+    const std::string rightTitle = rhs.title.empty() ? rhs.path : rhs.title;
+    if (leftTitle != rightTitle) {
+      return leftTitle < rightTitle;
+    }
+    return lhs.author < rhs.author;
+  });
 }
 
 void RecentBooksActivity::onEnter() {
@@ -89,7 +98,7 @@ void RecentBooksActivity::render(RenderLock&&) {
   const auto pageHeight = renderer.getScreenHeight();
   const auto& metrics = UITheme::getInstance().getMetrics();
 
-  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_MENU_RECENT_BOOKS));
+  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_LIBRARY));
 
   const int contentTop = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
   const int contentHeight = pageHeight - contentTop - metrics.buttonHintsHeight - metrics.verticalSpacing;

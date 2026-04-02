@@ -51,5 +51,7 @@ class OpdsBookBrowserActivity final : public Activity {
   void navigateToEntry(const OpdsEntry& entry);
   void navigateBack();
   void downloadBook(const OpdsEntry& book);
+  std::string buildDownloadPath(const OpdsEntry& book) const;
+  std::string makeUniquePath(const std::string& preferredPath) const;
   bool preventAutoSleep() override { return true; }
 };

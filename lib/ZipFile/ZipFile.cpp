@@ -34,6 +34,142 @@ int zipReadCallback(uzlib_uncomp* uncomp) {
 }
 }  // namespace
 
+ZipEntryInput::~ZipEntryInput() { close(); }
+
+int ZipEntryInput::readCallback(uzlib_uncomp* uncomp) {
+  auto* input = reinterpret_cast<ZipEntryInput*>(uncomp);
+  if (!input->file || input->compressedRemaining == 0 || !input->readBuffer || input->readBufferSize == 0) {
+    return -1;
+  }
+
+  const size_t toRead =
+      input->compressedRemaining < input->readBufferSize ? input->compressedRemaining : input->readBufferSize;
+  const size_t bytesRead = input->file->read(input->readBuffer, toRead);
+  input->compressedRemaining -= bytesRead;
+
+  if (bytesRead == 0) {
+    return -1;
+  }
+
+  uncomp->source = input->readBuffer + 1;
+  uncomp->source_limit = input->readBuffer + bytesRead;
+  return input->readBuffer[0];
+}
+
+bool ZipEntryInput::begin(ZipFile* owner, FsFile* sourceFile, const uint16_t entryMethod,
+                          const size_t entryCompressedSize, const size_t entryInflatedSize, const size_t chunkSize,
+                          const bool closeOwnerOnDestroy) {
+  close();
+
+  zipFile = owner;
+  file = sourceFile;
+  method = entryMethod;
+  compressedRemaining = entryCompressedSize;
+  inflatedRemaining = entryInflatedSize;
+  closeZipOnDestroy = closeOwnerOnDestroy;
+  active = true;
+
+  if (method == ZIP_METHOD_STORED) {
+    return true;
+  }
+
+  if (method != ZIP_METHOD_DEFLATED) {
+    LOG_ERR("ZIP", "Unsupported compression method for reader: %u", method);
+    close();
+    return false;
+  }
+
+  readBufferSize = chunkSize > 0 ? chunkSize : 1024;
+  readBuffer = static_cast<uint8_t*>(malloc(readBufferSize));
+  if (!readBuffer) {
+    LOG_ERR("ZIP", "Failed to allocate reader buffer (%zu bytes)", readBufferSize);
+    close();
+    return false;
+  }
+
+  if (!reader.init(true)) {
+    LOG_ERR("ZIP", "Failed to initialize reader inflate state");
+    close();
+    return false;
+  }
+  reader.setReadCallback(readCallback);
+  return true;
+}
+
+int ZipEntryInput::read(void* buf, size_t count) {
+  if (!active || !file || !buf || count == 0 || inflatedRemaining == 0) {
+    return 0;
+  }
+
+  const size_t target = count < inflatedRemaining ? count : inflatedRemaining;
+  if (target == 0) {
+    return 0;
+  }
+
+  if (method == ZIP_METHOD_STORED) {
+    const int bytesRead = file->read(buf, target);
+    if (bytesRead > 0) {
+      inflatedRemaining -= static_cast<size_t>(bytesRead);
+    }
+    return bytesRead;
+  }
+
+  auto* out = static_cast<uint8_t*>(buf);
+  size_t totalProduced = 0;
+  while (totalProduced < target) {
+    size_t produced = 0;
+    const InflateStatus status = reader.readAtMost(out + totalProduced, target - totalProduced, &produced);
+    totalProduced += produced;
+    inflatedRemaining -= produced;
+
+    if (status == InflateStatus::Error) {
+      LOG_ERR("ZIP", "Inflate error while reading ZIP entry");
+      break;
+    }
+    if (status == InflateStatus::Done || produced == 0) {
+      break;
+    }
+  }
+
+  return static_cast<int>(totalProduced);
+}
+
+bool ZipEntryInput::skip(size_t count) {
+  uint8_t discard[128];
+  size_t remaining = count;
+  while (remaining > 0) {
+    const size_t chunk = remaining < sizeof(discard) ? remaining : sizeof(discard);
+    const int bytesRead = read(discard, chunk);
+    if (bytesRead <= 0) {
+      return false;
+    }
+    remaining -= static_cast<size_t>(bytesRead);
+  }
+  return true;
+}
+
+void ZipEntryInput::close() {
+  reader.deinit();
+
+  if (readBuffer) {
+    free(readBuffer);
+    readBuffer = nullptr;
+  }
+
+  if (closeZipOnDestroy && zipFile) {
+    zipFile->close();
+  }
+
+  zipFile = nullptr;
+  file = nullptr;
+  readBufferSize = 0;
+  compressedRemaining = 0;
+  inflatedRemaining = 0;
+  method = 0;
+  closeZipOnDestroy = false;
+  active = false;
+}
+
 bool ZipFile::loadAllFileStatSlims() {
   const bool wasOpen = isOpen();
   if (!wasOpen && !open()) {
@@ -637,4 +773,44 @@ bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t ch
 
   LOG_ERR("ZIP", "Unsupported compression method");
   return false;
+}
+
+bool ZipFile::openReader(const char* filename, ZipEntryInput& input, const size_t chunkSize) {
+  const bool wasOpen = isOpen();
+  if (!wasOpen && !open()) {
+    return false;
+  }
+
+  FileStatSlim fileStat = {};
+  if (!loadFileStatSlim(filename, &fileStat)) {
+    if (!wasOpen) {
+      close();
+    }
+    return false;
+  }
+
+  const long fileOffset = getDataOffset(fileStat);
+  if (fileOffset < 0) {
+    if (!wasOpen) {
+      close();
+    }
+    return false;
+  }
+
+  if (!file.seek(fileOffset)) {
+    if (!wasOpen) {
+      close();
+    }
+    return false;
+  }
+
+  if (!input.begin(this, &file, fileStat.method, fileStat.compressedSize, fileStat.uncompressedSize, chunkSize,
+                   !wasOpen)) {
+    if (!wasOpen) {
+      close();
+    }
+    return false;
+  }
+
+  return true;
 }

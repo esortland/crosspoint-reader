@@ -1,9 +1,12 @@
 #pragma once
 #include <HalStorage.h>
+#include <InflateReader.h>
 
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+class ZipEntryInput;
 
 class ZipFile {
  public:
@@ -69,4 +72,38 @@ class ZipFile {
   // These functions will open and close the zip as needed
   uint8_t* readFileToMemory(const char* filename, size_t* size = nullptr, bool trailingNullByte = false);
   bool readFileToStream(const char* filename, Print& out, size_t chunkSize);
+  bool openReader(const char* filename, ZipEntryInput& input, size_t chunkSize = 1024);
+};
+
+class ZipEntryInput {
+  friend class ZipFile;
+
+  // Must remain first so InflateReader's uzlib callback can cast back to ZipEntryInput.
+  InflateReader reader;
+  ZipFile* zipFile = nullptr;
+  FsFile* file = nullptr;
+  uint8_t* readBuffer = nullptr;
+  size_t readBufferSize = 0;
+  size_t compressedRemaining = 0;
+  size_t inflatedRemaining = 0;
+  uint16_t method = 0;
+  bool closeZipOnDestroy = false;
+  bool active = false;
+
+  static int readCallback(uzlib_uncomp* uncomp);
+  bool begin(ZipFile* owner, FsFile* sourceFile, uint16_t entryMethod, size_t entryCompressedSize,
+             size_t entryInflatedSize, size_t chunkSize, bool closeOwnerOnDestroy);
+
+ public:
+  ZipEntryInput() = default;
+  ~ZipEntryInput();
+
+  ZipEntryInput(const ZipEntryInput&) = delete;
+  ZipEntryInput& operator=(const ZipEntryInput&) = delete;
+
+  int read(void* buf, size_t count);
+  bool skip(size_t count);
+  size_t remaining() const { return inflatedRemaining; }
+  bool isOpen() const { return active; }
+  void close();
 };

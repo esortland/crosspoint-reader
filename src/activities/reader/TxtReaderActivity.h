@@ -5,6 +5,8 @@
 #include <vector>
 
 #include "CrossPointSettings.h"
+#include "ReaderBookState.h"
+#include "ReaderProgressDebouncer.h"
 #include "activities/Activity.h"
 
 class TxtReaderActivity final : public Activity {
@@ -20,6 +22,7 @@ class TxtReaderActivity final : public Activity {
   int linesPerPage = 0;
   int viewportWidth = 0;
   bool initialized = false;
+  ReaderProgressDebouncer progressDebouncer;
 
   // Cached settings for cache validation (different fonts/margins require re-indexing)
   int cachedFontId = 0;
@@ -29,6 +32,12 @@ class TxtReaderActivity final : public Activity {
   int cachedOrientedMarginRight = 0;
   int cachedOrientedMarginBottom = 0;
   int cachedOrientedMarginLeft = 0;
+  ReaderBookState readerBookState;
+  ReaderSettingsSnapshot globalSettingsSnapshot = {};
+  bool hasGlobalSettingsSnapshot = false;
+  unsigned long lastManualPageTurnAt = 0UL;
+  float averageManualPageTurnMs = 0.0f;
+  uint16_t manualPageTurnSamples = 0;
 
   void renderPage();
   void renderStatusBar() const;
@@ -38,8 +47,20 @@ class TxtReaderActivity final : public Activity {
   void buildPageIndex();
   bool loadPageIndexCache();
   void savePageIndexCache() const;
-  void saveProgress() const;
+  bool saveProgress() const;
+  bool persistProgressIfNeeded(bool force = false);
+  ReaderProgressSnapshot currentProgressSnapshot() const;
   void loadProgress();
+  bool persistReaderState() const;
+  void applyBookProfileIfNeeded();
+  void restoreGlobalSettingsSnapshot();
+  void recordManualPageTurn();
+  void toggleBookProfile();
+  void captureBookmark();
+  void openBookmarks();
+  void showReadingStats();
+  std::string buildBookmarkLabel() const;
+  void onReaderMenuConfirm(int action);
 
  public:
   explicit TxtReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::unique_ptr<Txt> txt)

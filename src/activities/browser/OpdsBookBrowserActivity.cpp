@@ -315,22 +315,18 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
 
   // Build full download URL
   std::string downloadUrl = UrlUtils::buildUrl(SETTINGS.opdsServerUrl, book.href);
-
-  // Create sanitized filename: "Title - Author.epub" or just "Title.epub" if no author
-  std::string baseName = book.title;
-  if (!book.author.empty()) {
-    baseName += " - " + book.author;
-  }
-  std::string filename = "/" + StringUtils::sanitizeFilename(baseName) + ".epub";
+  const std::string filename = buildDownloadPath(book);
 
   LOG_DBG("OPDS", "Downloading: %s -> %s", downloadUrl.c_str(), filename.c_str());
 
-  const auto result =
-      HttpDownloader::downloadToFile(downloadUrl, filename, [this](const size_t downloaded, const size_t total) {
-        downloadProgress = downloaded;
-        downloadTotal = total;
-        requestUpdate(true);  // Force update to refresh progress bar
-      });
+  const HttpDownloader::ProgressCallback progressCallback(this,
+                                                          [](void* ctx, const size_t downloaded, const size_t total) {
+                                                            auto* activity = static_cast<OpdsBookBrowserActivity*>(ctx);
+                                                            activity->downloadProgress = downloaded;
+                                                            activity->downloadTotal = total;
+                                                            activity->requestUpdate(true);
+                                                          });
+  const auto result = HttpDownloader::downloadToFile(downloadUrl, filename, progressCallback);
 
   if (result == HttpDownloader::OK) {
     LOG_DBG("OPDS", "Download complete: %s", filename.c_str());
@@ -339,14 +335,41 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
     Epub epub(filename, "/.crosspoint");
     epub.clearCache();
     LOG_DBG("OPDS", "Cleared cache for: %s", filename.c_str());
-
-    state = BrowserState::BROWSING;
-    requestUpdate();
+    activityManager.goToReader(filename);
   } else {
     state = BrowserState::ERROR;
     errorMessage = tr(STR_DOWNLOAD_FAILED);
     requestUpdate();
   }
+}
+
+std::string OpdsBookBrowserActivity::buildDownloadPath(const OpdsEntry& book) const {
+  std::string baseName = book.title;
+  if (!book.author.empty()) {
+    baseName += " - " + book.author;
+  }
+
+  const std::string sanitized = StringUtils::sanitizeFilename(baseName);
+  const std::string preferredPath = "/" + (sanitized.empty() ? std::string("downloaded-book") : sanitized) + ".epub";
+  return makeUniquePath(preferredPath);
+}
+
+std::string OpdsBookBrowserActivity::makeUniquePath(const std::string& preferredPath) const {
+  if (!Storage.exists(preferredPath.c_str())) {
+    return preferredPath;
+  }
+
+  const size_t dotPos = preferredPath.find_last_of('.');
+  const std::string base = dotPos == std::string::npos ? preferredPath : preferredPath.substr(0, dotPos);
+  const std::string ext = dotPos == std::string::npos ? "" : preferredPath.substr(dotPos);
+  for (int suffix = 2; suffix < 1000; ++suffix) {
+    const std::string candidate = base + " (" + std::to_string(suffix) + ")" + ext;
+    if (!Storage.exists(candidate.c_str())) {
+      return candidate;
+    }
+  }
+
+  return base + "-" + std::to_string(millis()) + ext;
 }
 
 void OpdsBookBrowserActivity::checkAndConnectWifi() {

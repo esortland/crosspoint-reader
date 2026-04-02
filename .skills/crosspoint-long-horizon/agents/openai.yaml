@@ -1,0 +1,4 @@
+interface:
+  display_name: "CrossPoint Long Horizon"
+  short_description: "Run CrossPoint long tasks with guardrails"
+  default_prompt: "Use $crosspoint-long-horizon to run this CrossPoint task with a lean milestone plan, durable worklog, and verification loop."
