@@ -126,7 +126,6 @@ void FileBrowserActivity::loadFiles() {
 
 void FileBrowserActivity::onEnter() {
   Activity::onEnter();
-
   loadFiles();
   restoreSelection();
 
@@ -392,3 +391,26 @@ void FileBrowserActivity::jumpToQuery(const std::string& query) {
     }
   }
 }
+
+#ifdef BENCHMARK_MODE
+bool FileBrowserActivity::benchRender() {
+  RenderLock lock(*this);
+  render(std::move(lock));
+  return true;
+}
+
+void FileBrowserActivity::benchMoveSelection(const int delta) {
+  if (files.empty() || delta == 0) {
+    return;
+  }
+
+  const int listSize = static_cast<int>(files.size());
+  int nextIndex = static_cast<int>(selectorIndex) + delta;
+  while (nextIndex < 0) {
+    nextIndex += listSize;
+  }
+  nextIndex %= listSize;
+  selectorIndex = static_cast<size_t>(nextIndex);
+  rememberSelection();
+}
+#endif

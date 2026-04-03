@@ -41,6 +41,16 @@ def get_git_branch(project_dir):
         return 'unknown'
 
 
+def get_git_short_sha(project_dir):
+    try:
+        return subprocess.check_output(
+            ['git', 'rev-parse', '--short', 'HEAD'],
+            text=True, stderr=subprocess.PIPE, cwd=project_dir
+        ).strip()
+    except Exception:
+        return 'unknown'
+
+
 def get_base_version(project_dir):
     ini_path = os.path.join(project_dir, 'platformio.ini')
     if not os.path.isfile(ini_path):
@@ -55,17 +65,22 @@ def get_base_version(project_dir):
 
 
 def inject_version(env):
-    # Only applies to the dev (default) environment; release envs set the
+    # Only applies to development-oriented environments; release envs set the
     # version via build_flags in platformio.ini and are unaffected.
-    if env['PIOENV'] != 'default':
+    if env['PIOENV'] not in ('default', 'benchmark'):
         return
 
     project_dir = env['PROJECT_DIR']
     base_version = get_base_version(project_dir)
     branch = get_git_branch(project_dir)
-    version_string = f'{base_version}-dev+{branch}'
+    short_sha = get_git_short_sha(project_dir)
+    suffix = 'bench' if env['PIOENV'] == 'benchmark' else 'dev'
+    version_string = f'{base_version}-{suffix}+{branch}'
+    build_id = f'{version_string}-{short_sha}'
 
     env.Append(CPPDEFINES=[('CROSSPOINT_VERSION', f'\\"{version_string}\\"')])
+    env.Append(CPPDEFINES=[('CROSSPOINT_GIT_COMMIT', f'\\"{short_sha}\\"')])
+    env.Append(CPPDEFINES=[('CROSSPOINT_BUILD_ID', f'\\"{build_id}\\"')])
     print(f'CrossPoint build version: {version_string}')
 
 

@@ -31,6 +31,9 @@ void ActivityManager::renderTaskTrampoline(void* param) {
 void ActivityManager::renderTaskLoop() {
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    taskENTER_CRITICAL(nullptr);
+    renderQueued = false;
+    taskEXIT_CRITICAL(nullptr);
     // Acquire the lock before reading currentActivity to avoid a TOCTOU race
     // where the main task deletes the activity between the null-check and render().
     RenderLock lock;
@@ -82,6 +85,7 @@ void ActivityManager::loop() {
       } else {
         currentActivity = std::move(stackActivities.back());
         stackActivities.pop_back();
+        sleepTransitionActive = false;
         LOG_DBG("ACT", "Popped from activity stack, new size = %zu", stackActivities.size());
         // Handle result if necessary
         if (currentActivity->resultHandler) {
@@ -122,6 +126,7 @@ void ActivityManager::loop() {
       }
       pendingAction = PendingAction::None;
       currentActivity = std::move(pendingActivity);
+      sleepTransitionActive = false;
 
       lock.unlock();  // onEnter may acquire its own lock
       currentActivity->onEnter();
@@ -133,11 +138,7 @@ void ActivityManager::loop() {
 
   if (requestedUpdate) {
     requestedUpdate = false;
-    // Using direct notification to signal the render task to update
-    // Increment counter so multiple rapid calls won't be lost
-    if (renderTaskHandle) {
-      xTaskNotify(renderTaskHandle, 1, eIncrement);
-    }
+    queueRenderIfNeeded();
   }
 }
 
@@ -159,6 +160,7 @@ void ActivityManager::replaceActivity(std::unique_ptr<Activity>&& newActivity) {
   } else {
     // No current activity, safe to launch immediately
     currentActivity = std::move(newActivity);
+    sleepTransitionActive = false;
     currentActivity->onEnter();
   }
 }
@@ -186,8 +188,30 @@ void ActivityManager::goToReader(std::string path) {
 }
 
 void ActivityManager::goToSleep() {
-  replaceActivity(std::make_unique<SleepActivity>(renderer, mappedInput));
-  loop();  // Important: sleep screen must be rendered immediately, the caller will go to sleep right after this returns
+  RenderLock lock;
+  goToSleep(lock);
+}
+
+void ActivityManager::goToSleep(const RenderLock& lock) {
+  sleepTransitionActive = true;
+  requestedUpdate = false;
+  pendingActivity.reset();
+  pendingAction = PendingAction::None;
+  taskENTER_CRITICAL(nullptr);
+  renderQueued = false;
+  taskEXIT_CRITICAL(nullptr);
+
+  if (currentActivity) {
+    exitActivity(lock);
+  }
+
+  while (!stackActivities.empty()) {
+    stackActivities.back()->onExit();
+    stackActivities.pop_back();
+  }
+
+  currentActivity = std::make_unique<SleepActivity>(renderer, mappedInput);
+  currentActivity->onEnter();
 }
 
 void ActivityManager::goToBoot() { replaceActivity(std::make_unique<BootActivity>(renderer, mappedInput)); }
@@ -224,10 +248,12 @@ bool ActivityManager::isReaderActivity() const { return currentActivity && curre
 bool ActivityManager::skipLoopDelay() const { return currentActivity && currentActivity->skipLoopDelay(); }
 
 void ActivityManager::requestUpdate(bool immediate) {
+  if (sleepTransitionActive) {
+    return;
+  }
+
   if (immediate) {
-    if (renderTaskHandle) {
-      xTaskNotify(renderTaskHandle, 1, eIncrement);
-    }
+    queueRenderIfNeeded();
   } else {
     // Deferring the update until current loop is finished
     // This is to avoid multiple updates being requested in the same loop
@@ -235,7 +261,7 @@ void ActivityManager::requestUpdate(bool immediate) {
   }
 }
 void ActivityManager::requestUpdateAndWait() {
-  if (!renderTaskHandle) {
+  if (!renderTaskHandle || sleepTransitionActive) {
     return;
   }
 
@@ -260,8 +286,26 @@ void ActivityManager::requestUpdateAndWait() {
   // Cannot call while holding RenderLock or it will cause a deadlock
   assert(!holdingRenderLock && "Cannot call requestUpdateAndWait() while holding RenderLock");
 
-  xTaskNotify(renderTaskHandle, 1, eIncrement);
+  queueRenderIfNeeded();
   ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+}
+
+void ActivityManager::queueRenderIfNeeded() {
+  if (!renderTaskHandle || sleepTransitionActive) {
+    return;
+  }
+
+  bool shouldNotify = false;
+  taskENTER_CRITICAL(nullptr);
+  if (!renderQueued) {
+    renderQueued = true;
+    shouldNotify = true;
+  }
+  taskEXIT_CRITICAL(nullptr);
+
+  if (shouldNotify) {
+    xTaskNotify(renderTaskHandle, 1, eIncrement);
+  }
 }
 
 // RenderLock

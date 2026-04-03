@@ -1,5 +1,6 @@
 #include "EpubReaderActivity.h"
 
+#include <BenchmarkManager.h>
 #include <Epub/Page.h>
 #include <Epub/blocks/TextBlock.h>
 #include <FontCacheManager.h>
@@ -872,15 +873,17 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   LOG_DBG("ERS", "Heap: before=%lu after=%lu delta=%ld", heapBefore, heapAfter,
           (int32_t)heapAfter - (int32_t)heapBefore);
 
-  // Force special handling for pages with images when anti-aliasing is on
-  bool imagePageWithAA = page->hasImages() && SETTINGS.textAntiAliasing;
+  const bool pageHasImages = page->hasImages();
+  BENCHMARK.noteScenarioMetadata("render_path", SETTINGS.textAntiAliasing ? "text_aa" : "bw");
+  BENCHMARK.noteScenarioMetadata("refresh_policy", "refresh_cycle");
+  BENCHMARK.noteScenarioMetadata("content_class", pageHasImages ? "image" : "text");
 
   page->render(renderer, SETTINGS.getReaderFontId(), orientedMarginLeft, orientedMarginTop);
   renderStatusBar();
   fcm->logStats("bw_render");
   const auto tBwRender = millis();
 
-  if (imagePageWithAA) {
+  if (pageHasImages && SETTINGS.textAntiAliasing) {
     // Double FAST_REFRESH with selective image blanking (pablohc's technique):
     // HALF_REFRESH sets particles too firmly for the grayscale LUT to adjust.
     // Instead, blank only the image area and do two fast refreshes.
@@ -904,13 +907,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   }
   const auto tDisplay = millis();
 
-  // Save bw buffer to reset buffer state after grayscale data sync
-  renderer.storeBwBuffer();
-  const auto tBwStore = millis();
-
   // grayscale rendering
   // TODO: Only do this if font supports it
   if (SETTINGS.textAntiAliasing) {
+    if (!renderer.storeBwBuffer()) {
+      LOG_ERR("ERS", "Failed to store BW buffer for grayscale pass");
+      return;
+    }
+    const auto tBwStore = millis();
+
     renderer.clearScreen(0x00);
     renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
     page->render(renderer, SETTINGS.getReaderFontId(), orientedMarginLeft, orientedMarginTop);
@@ -941,15 +946,9 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
             tPrewarm - t0, tBwRender - tPrewarm, tDisplay - tBwRender, tBwStore - tDisplay, tGrayLsb - tBwStore,
             tGrayMsb - tGrayLsb, tGrayDisplay - tGrayMsb, tBwRestore - tGrayDisplay, tEnd - t0);
   } else {
-    // restore the bw data
-    renderer.restoreBwBuffer();
-    const auto tBwRestore = millis();
-
     const auto tEnd = millis();
-    LOG_DBG("ERS",
-            "Page render: prewarm=%lums bw_render=%lums display=%lums bw_store=%lums bw_restore=%lums total=%lums",
-            tPrewarm - t0, tBwRender - tPrewarm, tDisplay - tBwRender, tBwStore - tDisplay, tBwRestore - tBwStore,
-            tEnd - t0);
+    LOG_DBG("ERS", "Page render: prewarm=%lums bw_render=%lums display=%lums total=%lums", tPrewarm - t0,
+            tBwRender - tPrewarm, tDisplay - tBwRender, tEnd - t0);
   }
 }
 
@@ -1280,6 +1279,93 @@ void EpubReaderActivity::showReadingStats() {
       std::make_unique<ReaderStatsActivity>(renderer, mappedInput, tr(STR_READING_STATS), std::move(lines)),
       [this](const ActivityResult&) { requestUpdate(); });
 }
+
+#ifdef BENCHMARK_MODE
+bool EpubReaderActivity::benchRender() {
+  if (!epub) {
+    return false;
+  }
+
+  RenderLock lock(*this);
+  render(std::move(lock));
+  return true;
+}
+
+bool EpubReaderActivity::benchTurnPage(const bool isForwardTurn) {
+  if (!epub) {
+    return false;
+  }
+  if (!section && !benchRender()) {
+    return false;
+  }
+  if (!section && currentSpineIndex != epub->getSpineItemsCount()) {
+    return false;
+  }
+
+  if (section || currentSpineIndex < epub->getSpineItemsCount()) {
+    pageTurn(isForwardTurn);
+  }
+  return benchRender();
+}
+
+bool EpubReaderActivity::benchJumpToChapter(const int targetSpineIndex, const bool goToLastPage) {
+  if (!epub) {
+    return false;
+  }
+
+  const int spineCount = epub->getSpineItemsCount();
+  if (spineCount <= 0) {
+    return false;
+  }
+
+  const int clampedIndex = std::max(0, std::min(targetSpineIndex, spineCount - 1));
+  {
+    RenderLock lock(*this);
+    currentSpineIndex = clampedIndex;
+    nextPageNumber = goToLastPage ? UINT16_MAX : 0;
+    section.reset();
+  }
+  return benchRender();
+}
+
+bool EpubReaderActivity::benchJumpToPercent(const int percent) {
+  jumpToPercent(percent);
+  return benchRender();
+}
+
+bool EpubReaderActivity::benchApplyOrientation(const uint8_t orientation) {
+  if (SETTINGS.orientation == orientation) {
+    return benchRender();
+  }
+
+  {
+    RenderLock lock(*this);
+    if (section) {
+      cachedSpineIndex = currentSpineIndex;
+      cachedChapterTotalPageCount = section->pageCount;
+      nextPageNumber = section->currentPage;
+    }
+    SETTINGS.orientation = orientation;
+    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+    section.reset();
+  }
+  return benchRender();
+}
+
+int EpubReaderActivity::benchGetCurrentPageNumber() const {
+  if (section) {
+    return section->currentPage;
+  }
+  return nextPageNumber == UINT16_MAX ? std::max(0, cachedChapterTotalPageCount - 1) : nextPageNumber;
+}
+
+int EpubReaderActivity::benchGetCurrentChapterPageCount() const {
+  if (section) {
+    return section->pageCount;
+  }
+  return cachedChapterTotalPageCount;
+}
+#endif
 
 void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool savePosition) {
   if (!epub) return;

@@ -61,6 +61,10 @@ class ActivityManager {
   // Whether to trigger a render after the current loop()
   // This variable must only be set by the main loop, to avoid race conditions
   bool requestedUpdate = false;
+  bool renderQueued = false;
+  bool sleepTransitionActive = false;
+
+  void queueRenderIfNeeded();
 
  public:
   explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput)
@@ -68,7 +72,11 @@ class ActivityManager {
     assert(renderingMutex != nullptr && "Failed to create rendering mutex");
     stackActivities.reserve(10);
   }
-  ~ActivityManager() { assert(false); /* should never be called */ };
+  ~ActivityManager() {
+#ifndef CROSSPOINT_EMULATED
+    assert(false); /* should never be called */
+#endif
+  };
 
   void begin();
   void loop();
@@ -84,6 +92,7 @@ class ActivityManager {
   void goToBrowser();
   void goToReader(std::string path);
   void goToSleep();
+  void goToSleep(const RenderLock& lock);
   void goToBoot();
   void goToFullScreenMessage(std::string message, EpdFontFamily::Style style = EpdFontFamily::REGULAR);
   void goHome();

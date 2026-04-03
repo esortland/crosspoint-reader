@@ -1,0 +1,21 @@
+{
+  "name": "hal",
+  "version": "1.0.0",
+  "dependencies": [
+    {
+      "name": "BatteryMonitor"
+    },
+    {
+      "name": "InputManager"
+    },
+    {
+      "name": "EInkDisplay"
+    },
+    {
+      "name": "SDCardManager"
+    },
+    {
+      "name": "SdFat"
+    }
+  ]
+}

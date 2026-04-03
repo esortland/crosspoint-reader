@@ -1,8 +1,12 @@
 #include "GfxRenderer.h"
 
+#include <BenchmarkManager.h>
 #include <FontDecompressor.h>
 #include <Logging.h>
 #include <Utf8.h>
+
+#include <algorithm>
+#include <cassert>
 
 #include "FontCacheManager.h"
 
@@ -31,6 +35,8 @@ void GfxRenderer::begin() {
 }
 
 void GfxRenderer::insertFont(const int fontId, EpdFontFamily font) { fontMap.insert({fontId, font}); }
+
+namespace {
 
 // Translate logical (x,y) coordinates to physical panel coordinates based on current orientation
 // This should always be inlined for better performance
@@ -65,6 +71,8 @@ static inline void rotateCoordinates(const GfxRenderer::Orientation orientation,
     }
   }
 }
+
+}  // namespace
 
 enum class TextRotation { None, Rotated90CW };
 
@@ -218,7 +226,7 @@ void GfxRenderer::drawText(const int fontId, const int x, const int y, const cha
     return;
   }
 
-  if (fontCacheManager_ && fontCacheManager_->isScanning()) {
+  if (isPrewarmScanning()) {
     fontCacheManager_->recordText(text, fontId, style);
     return;
   }
@@ -269,7 +277,7 @@ void GfxRenderer::drawText(const int fontId, const int x, const int y, const cha
 }
 
 void GfxRenderer::drawLine(int x1, int y1, int x2, int y2, const bool state) const {
-  if (fontCacheManager_ && fontCacheManager_->isScanning()) return;
+  if (isPrewarmScanning()) return;
   if (x1 == x2) {
     if (y2 < y1) {
       std::swap(y1, y2);
@@ -309,6 +317,8 @@ void GfxRenderer::drawLine(int x1, int y1, int x2, int y2, const bool state) con
     }
   }
 }
+
+bool GfxRenderer::isPrewarmScanning() const { return fontCacheManager_ && fontCacheManager_->isScanning(); }
 
 void GfxRenderer::drawLine(int x1, int y1, int x2, int y2, const int lineWidth, const bool state) const {
   for (int i = 0; i < lineWidth; i++) {
@@ -827,10 +837,27 @@ void GfxRenderer::invertScreen() const {
   }
 }
 
+void GfxRenderer::displayBuffer() const { displayBuffer(HalDisplay::FAST_REFRESH); }
+
 void GfxRenderer::displayBuffer(const HalDisplay::RefreshMode refreshMode) const {
   auto elapsed = millis() - start_ms;
   LOG_DBG("GFX", "Time = %lu ms from clearScreen to displayBuffer", elapsed);
+  BENCHMARK.captureFramebufferDiff(frameBuffer, HalDisplay::BUFFER_SIZE);
+  BENCHMARK.noteRefreshReason(refreshMode == HalDisplay::FULL_REFRESH
+                                  ? "full"
+                                  : (refreshMode == HalDisplay::HALF_REFRESH ? "half" : "fast"));
   display.displayBuffer(refreshMode, fadingFix);
+}
+
+void GfxRenderer::displayBuffer(const HalDisplay::RefreshMode refreshMode, const bool turnOffScreen) const {
+  auto elapsed = millis() - start_ms;
+  LOG_DBG("GFX", "Time = %lu ms from clearScreen to displayBuffer", elapsed);
+  BENCHMARK.captureFramebufferDiff(frameBuffer, HalDisplay::BUFFER_SIZE);
+  BENCHMARK.noteRefreshReason(turnOffScreen ? "turnoff"
+                                            : (refreshMode == HalDisplay::FULL_REFRESH
+                                                   ? "full"
+                                                   : (refreshMode == HalDisplay::HALF_REFRESH ? "half" : "fast")));
+  display.displayBuffer(refreshMode, fadingFix || turnOffScreen);
 }
 
 std::string GfxRenderer::truncatedText(const int fontId, const char* text, const int maxWidth,
@@ -1105,6 +1132,10 @@ void GfxRenderer::copyGrayscaleLsbBuffers() const { display.copyGrayscaleLsbBuff
 void GfxRenderer::copyGrayscaleMsbBuffers() const { display.copyGrayscaleMsbBuffers(frameBuffer); }
 
 void GfxRenderer::displayGrayBuffer() const { display.displayGrayBuffer(fadingFix); }
+
+void GfxRenderer::displayGrayBuffer(const bool turnOffScreen) const {
+  display.displayGrayBuffer(fadingFix || turnOffScreen);
+}
 
 void GfxRenderer::freeBwBufferChunks() {
   for (auto& bwBufferChunk : bwBufferChunks) {

@@ -35,4 +35,11 @@ class FileBrowserActivity final : public Activity {
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+
+#ifdef BENCHMARK_MODE
+  bool benchRender();
+  void benchMoveSelection(int delta);
+  size_t benchFileCount() const { return files.size(); }
+  size_t benchSelectionIndex() const { return selectorIndex; }
+#endif
 };

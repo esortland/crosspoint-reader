@@ -1,3 +1,4 @@
+#include <BenchmarkManager.h>
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 
@@ -34,7 +35,14 @@ EInkDisplay::RefreshMode convertRefreshMode(HalDisplay::RefreshMode mode) {
 }
 
 void HalDisplay::displayBuffer(HalDisplay::RefreshMode mode, bool turnOffScreen) {
+  BENCHMARK.noteDisplayBuffer(mode, turnOffScreen);
   einkDisplay.displayBuffer(convertRefreshMode(mode), turnOffScreen);
+}
+
+void HalDisplay::displayWindow(const uint16_t x, const uint16_t y, const uint16_t w, const uint16_t h,
+                               const bool turnOffScreen) {
+  BENCHMARK.noteDisplayBuffer(HalDisplay::FAST_REFRESH, turnOffScreen);
+  einkDisplay.displayWindow(x, y, w, h, turnOffScreen);
 }
 
 void HalDisplay::refreshDisplay(HalDisplay::RefreshMode mode, bool turnOffScreen) {
@@ -55,4 +63,7 @@ void HalDisplay::copyGrayscaleMsbBuffers(const uint8_t* msbBuffer) { einkDisplay
 
 void HalDisplay::cleanupGrayscaleBuffers(const uint8_t* bwBuffer) { einkDisplay.cleanupGrayscaleBuffers(bwBuffer); }
 
-void HalDisplay::displayGrayBuffer(bool turnOffScreen) { einkDisplay.displayGrayBuffer(turnOffScreen); }
+void HalDisplay::displayGrayBuffer(bool turnOffScreen) {
+  BENCHMARK.noteDisplayGrayBuffer();
+  einkDisplay.displayGrayBuffer(turnOffScreen);
+}

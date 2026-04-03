@@ -1,5 +1,6 @@
 #include "TxtReaderActivity.h"
 
+#include <BenchmarkManager.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
@@ -513,6 +514,9 @@ void TxtReaderActivity::renderPage() {
   renderLines();
   renderStatusBar();
 
+  BENCHMARK.noteScenarioMetadata("render_path", SETTINGS.textAntiAliasing ? "text_aa" : "bw");
+  BENCHMARK.noteScenarioMetadata("refresh_policy", "refresh_cycle");
+  BENCHMARK.noteScenarioMetadata("content_class", "text");
   ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
 
   if (SETTINGS.textAntiAliasing) {
@@ -895,3 +899,45 @@ void TxtReaderActivity::savePageIndexCache() const {
   f.close();
   LOG_DBG("TRS", "Saved page index cache: %d pages", totalPages);
 }
+
+#ifdef BENCHMARK_MODE
+bool TxtReaderActivity::benchRender() {
+  if (!txt) {
+    return false;
+  }
+
+  RenderLock lock(*this);
+  render(std::move(lock));
+  return true;
+}
+
+bool TxtReaderActivity::benchTurnPage(const bool isForwardTurn) {
+  if (!txt) {
+    return false;
+  }
+  if (!initialized && !benchRender()) {
+    return false;
+  }
+
+  if (isForwardTurn) {
+    if (currentPage < totalPages - 1) {
+      currentPage++;
+    }
+  } else if (currentPage > 0) {
+    currentPage--;
+  }
+
+  return benchRender();
+}
+
+bool TxtReaderActivity::benchApplyOrientation(const uint8_t orientation) {
+  SETTINGS.orientation = orientation;
+  if (readerBookState.profile.enabled) {
+    readerBookState.profile.settings.orientation = orientation;
+    persistReaderState();
+  }
+  ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+  initialized = false;
+  return benchRender();
+}
+#endif
