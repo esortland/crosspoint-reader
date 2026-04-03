@@ -24,22 +24,21 @@ Slug: `benchmark-harness`
 ## Current Milestone Focus
 
 - Status:
-  - Original benchmark-harness milestones are landed locally.
-  - Post-P0 optimization work starts here, using this same task stack.
+  - The benchmark harness remains landed locally.
+  - The adaptive/runtime tuning layer has been removed from the branch.
+  - The branch is back to the stable explicit reader/UI refresh path plus the benchmark firmware and tooling.
 - Current focus:
-  - Milestone 4:
-    - decide which medium-effort runtime primitive gives the next best measured gain without spending another large
-      RAM chunk
-    - prefer work that reuses the now-landed adaptive tile signatures and benchmark telemetry before adding new caches
-    - keep reader text/image split points measurable in both `default` and `benchmark` envs
+  - Keep the benchmark harness stable and deterministic.
+  - Keep shared reader/UI rendering on the explicit pre-experiment refresh contract.
+  - Use future optimization work only as isolated, opt-in experiments after stronger device evidence exists.
+  - Device benchmark UX:
+    - keep the default hardware `priority` pack short and non-rebooting
+    - reserve sleep/wake and longer ghost/image stress for explicit `full` or repeated `scenario=...` configs
 - Next files or flows to inspect:
-  - `lib/AdaptiveRefreshScheduler/AdaptiveRefreshScheduler.cpp`
-  - `lib/GfxRenderer/GfxRenderer.cpp`
-  - `src/activities/reader/EpubReaderActivity.cpp`
-  - `src/activities/reader/TxtReaderActivity.cpp`
-  - `src/activities/reader/XtcReaderActivity.cpp`
-  - `lib/Epub/Epub/Section.cpp`
   - `src/benchmark/BenchmarkRunner.cpp`
+  - `lib/Benchmark/BenchmarkManager.cpp`
+  - `docs/contributing/benchmarking.md`
+  - latest device `/bench/runs/run-.../results.csv` from the safe `priority` pack
 
 ## Resource Risks To Track
 
@@ -47,8 +46,7 @@ Slug: `benchmark-harness`
 - CSV/JSONL output must stream to files; do not accumulate whole-run results in RAM.
 - Screenshot checkpoints must not use the interactive screenshot path that flashes a border and delays for one second.
 - Emulator portability must not pull device-only ESP-IDF headers into host builds; guard those includes and fall back gracefully for unsupported metrics such as largest free block or panel battery data.
-- Runtime adaptive refresh must not allocate a second full 48 KB framebuffer in normal builds.
-- Any dirty-window implementation must not heap-allocate per selection move in tight UI loops.
+- Do not reintroduce refresh-policy experiments into shared renderer APIs without explicit hardware-backed gating.
 
 ## Stop Conditions
 

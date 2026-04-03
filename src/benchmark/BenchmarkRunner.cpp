@@ -13,19 +13,19 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
 
 #include "../CrossPointSettings.h"
 #include "../MappedInputManager.h"
-#include "../fontIds.h"
 #include "../activities/home/FileBrowserActivity.h"
 #include "../activities/reader/EpubReaderActivity.h"
 #include "../activities/reader/ReaderBookState.h"
 #include "../activities/reader/TxtReaderActivity.h"
+#include "../fontIds.h"
 
 extern HalDisplay display;
 
@@ -69,15 +69,16 @@ enum ScenarioFlag : uint32_t {
   ScenarioWarmOpenLargeTxt = 1u << 12,
 };
 
-constexpr uint32_t kPriorityScenarioMask = ScenarioTurn20TextPages | ScenarioTurn20ImageHeavyPages |
-                                           ScenarioNavigate100MenuMoves | ScenarioSleepWake10Cycles |
-                                           ScenarioGhost50TurnsText;
+constexpr uint32_t kEmulatorPriorityScenarioMask = ScenarioTurn20TextPages | ScenarioTurn20ImageHeavyPages |
+                                                   ScenarioNavigate100MenuMoves | ScenarioSleepWake10Cycles |
+                                                   ScenarioGhost50TurnsText;
+constexpr uint32_t kDevicePriorityScenarioMask =
+    ScenarioTurn20TextPages | ScenarioNavigate100MenuMoves | ScenarioSettingsChangeRoundtrip;
 constexpr uint32_t kFullScenarioMask =
-    ScenarioColdOpenLargeEpub | ScenarioWarmOpenLargeEpub | ScenarioTurn20TextPages |
-    ScenarioTurn20ImageHeavyPages | ScenarioChapterJumpForwardBack | ScenarioNavigate100MenuMoves |
-    ScenarioSettingsChangeRoundtrip | ScenarioSleepWake10Cycles | ScenarioReadingDaySimulation |
-    ScenarioGhost50TurnsText | ScenarioGhost50TurnsMixed | ScenarioRepeatedPartialSameRegion |
-    ScenarioWarmOpenLargeTxt;
+    ScenarioColdOpenLargeEpub | ScenarioWarmOpenLargeEpub | ScenarioTurn20TextPages | ScenarioTurn20ImageHeavyPages |
+    ScenarioChapterJumpForwardBack | ScenarioNavigate100MenuMoves | ScenarioSettingsChangeRoundtrip |
+    ScenarioSleepWake10Cycles | ScenarioReadingDaySimulation | ScenarioGhost50TurnsText | ScenarioGhost50TurnsMixed |
+    ScenarioRepeatedPartialSameRegion | ScenarioWarmOpenLargeTxt;
 
 enum class ResumeKind : uint8_t {
   None = 0,
@@ -112,9 +113,9 @@ struct BenchmarkBaselineSettings {
 struct BenchmarkRuntimeConfig {
   uint32_t enabledScenarios =
 #ifdef CROSSPOINT_EMULATED
-      kPriorityScenarioMask;
+      kEmulatorPriorityScenarioMask;
 #else
-      kFullScenarioMask;
+      kDevicePriorityScenarioMask;
 #endif
   bool scenarioListExplicit = false;
 };
@@ -196,8 +197,7 @@ BenchmarkRuntimeConfig runtimeConfig = {};
 void drawStatusMessage(const GfxRenderer& renderer, const char* headline, const char* detail = nullptr,
                        const bool turnOffScreen = false) {
   renderer.clearScreen();
-  renderer.drawCenteredText(UI_12_FONT_ID, kStatusY, headline ? headline : tr(STR_LOADING), true,
-                            EpdFontFamily::BOLD);
+  renderer.drawCenteredText(UI_12_FONT_ID, kStatusY, headline ? headline : tr(STR_LOADING), true, EpdFontFamily::BOLD);
   if (detail && *detail) {
     renderer.drawCenteredText(UI_10_FONT_ID, kSubStatusY, detail);
   }
@@ -232,6 +232,7 @@ bool runScenario(bool (*scenarioFn)(), const char* scenarioName) {
     abortBenchmarkRun(scenarioName);
     return false;
   }
+  LOG_INF(MODULE, "Running benchmark scenario: %s", scenarioName ? scenarioName : "unknown");
   return requireScenario(scenarioFn(), scenarioName);
 }
 
@@ -272,7 +273,12 @@ void applyScenarioSet(BenchmarkRuntimeConfig& config, const std::string& name) {
     config.enabledScenarios = kFullScenarioMask;
     config.scenarioListExplicit = false;
   } else if (name == "priority") {
-    config.enabledScenarios = kPriorityScenarioMask;
+    config.enabledScenarios =
+#ifdef CROSSPOINT_EMULATED
+        kEmulatorPriorityScenarioMask;
+#else
+        kDevicePriorityScenarioMask;
+#endif
     config.scenarioListExplicit = false;
   }
 }
@@ -928,7 +934,10 @@ void runAllScenarios() {
     if (!continueSleepWake(state)) {
       return;
     }
-    runReadingDaySimulation();
+    if (shouldRunScenario(ScenarioReadingDaySimulation) &&
+        !runScenario(&runReadingDaySimulation, "reading_day_simulation")) {
+      return;
+    }
     finalizeRun();
     return;
   }
@@ -965,8 +974,7 @@ void runAllScenarios() {
   if (shouldRunScenario(ScenarioGhost50TurnsText) && !runScenario(&runGhost50TurnsText, "ghost_50_turns_text")) {
     return;
   }
-  if (shouldRunScenario(ScenarioGhost50TurnsMixed) &&
-      !runScenario(&runGhost50TurnsMixed, "ghost_50_turns_mixed")) {
+  if (shouldRunScenario(ScenarioGhost50TurnsMixed) && !runScenario(&runGhost50TurnsMixed, "ghost_50_turns_mixed")) {
     return;
   }
   if (shouldRunScenario(ScenarioRepeatedPartialSameRegion) &&
@@ -978,8 +986,7 @@ void runAllScenarios() {
   }
 
 #ifdef CROSSPOINT_EMULATED
-  if (shouldRunScenario(ScenarioSleepWake10Cycles) &&
-      !runScenario(&runSleepWake10Cycles, "sleep_wake_10_cycles")) {
+  if (shouldRunScenario(ScenarioSleepWake10Cycles) && !runScenario(&runSleepWake10Cycles, "sleep_wake_10_cycles")) {
     return;
   }
 #else

@@ -445,6 +445,7 @@ void BenchmarkManager::beginPhase(const char* phaseName) {
   impl->currentPhase.batteryBefore = currentBatteryPercentage();
   impl->currentPhase.name = phaseName ? phaseName : "phase";
   impl->currentPhaseMetadata.clear();
+  impl->adaptiveRefresh = {};
 #else
   (void)phaseName;
 #endif
@@ -484,7 +485,7 @@ void BenchmarkManager::endPhase() {
 
     appendToBuffer(
         csvLine, sizeof(csvLine), csvUsed,
-        "%lu,%s,%s,%s,%s,%lu,%u,%u,%u,%u,%u,%u,%llu,%u,%llu,%u,%u,%s,%d,%u,%u,%u,%u,%u,%u,%u,%llu,%u,%u,%d,%s\n",
+        "%lu,%s,%s,%s,%s,%lu,%u,%u,%u,%u,%u,%u,%llu,%u,%llu,%u,%u,%s,%d,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%u,%u,%d,%s\n",
         finishedAtMs, CROSSPOINT_BUILD_ID, benchmarkEnvironmentName(), impl->currentScenario.c_str(),
         impl->currentPhase.name.c_str(), durationMs, impl->currentPhase.heapFreeBefore, heapFreeAfter,
         ESP.getMinFreeHeap(), impl->currentPhase.largestBlockBefore, largestBlockAfter, delta.sdReadCount,

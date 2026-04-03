@@ -1,6 +1,5 @@
 #include "FileBrowserActivity.h"
 
-#include <AdaptiveRefreshScheduler.h>
 #include <Epub.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
@@ -127,8 +126,6 @@ void FileBrowserActivity::loadFiles() {
 
 void FileBrowserActivity::onEnter() {
   Activity::onEnter();
-
-  hasRenderedFrame = false;
   loadFiles();
   restoreSelection();
 
@@ -137,7 +134,6 @@ void FileBrowserActivity::onEnter() {
 
 void FileBrowserActivity::onExit() {
   rememberSelection();
-  hasRenderedFrame = false;
   Activity::onExit();
   files.clear();
 }
@@ -307,9 +303,6 @@ void FileBrowserActivity::render(RenderLock&&) {
   const int contentTop = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
   const int contentHeight =
       pageHeight - contentTop - metrics.buttonHintsHeight - metrics.verticalSpacing * 2 - actionHintHeight;
-  const int rowHeight = metrics.listRowHeight;
-  const int pageItems = rowHeight > 0 ? std::max(1, contentHeight / rowHeight) : 1;
-  const size_t pageStartIndex = files.empty() ? 0 : (selectorIndex / pageItems) * pageItems;
   if (files.empty()) {
     renderer.drawText(UI_10_FONT_ID, metrics.contentSidePadding, contentTop + 20, tr(STR_NO_FILES_FOUND));
   } else {
@@ -331,34 +324,7 @@ void FileBrowserActivity::render(RenderLock&&) {
                             files.empty() ? "" : tr(STR_DIR_UP), files.empty() ? "" : tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
-  auto& scheduler = AdaptiveRefreshScheduler::getInstance();
-  scheduler.setScene(AdaptiveRefreshScheduler::SceneType::UI);
-  scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
-
-  const bool canUseWindowUpdate =
-      hasRenderedFrame && !files.empty() && lastRenderedFileCount == files.size() && lastRenderedBasepath == basepath &&
-      lastRenderedPageStartIndex == pageStartIndex && lastRenderedShowActionHint == showActionHint &&
-      lastRenderedSelectedIsFile == selectedIsFile && lastRenderedSelectorIndex != selectorIndex;
-
-  if (canUseWindowUpdate) {
-    const int previousRow = static_cast<int>(lastRenderedSelectorIndex % pageItems);
-    const int currentRow = static_cast<int>(selectorIndex % pageItems);
-    const int dirtyRowMin = std::min(previousRow, currentRow);
-    const int dirtyRowMax = std::max(previousRow, currentRow);
-    const int dirtyTop = std::max(contentTop, contentTop + dirtyRowMin * rowHeight - 4);
-    const int dirtyBottom = std::min(contentTop + contentHeight, contentTop + (dirtyRowMax + 1) * rowHeight + 4);
-    renderer.displayWindow(0, dirtyTop, pageWidth, dirtyBottom - dirtyTop);
-  } else {
-    renderer.displayBuffer();
-  }
-
-  hasRenderedFrame = true;
-  lastRenderedSelectorIndex = selectorIndex;
-  lastRenderedPageStartIndex = pageStartIndex;
-  lastRenderedFileCount = files.size();
-  lastRenderedShowActionHint = showActionHint;
-  lastRenderedSelectedIsFile = selectedIsFile;
-  lastRenderedBasepath = basepath;
+  renderer.displayBuffer();
 }
 
 size_t FileBrowserActivity::findEntry(const std::string& name) const {

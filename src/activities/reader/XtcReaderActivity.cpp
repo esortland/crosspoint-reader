@@ -7,14 +7,12 @@
 
 #include "XtcReaderActivity.h"
 
-#include <AdaptiveRefreshScheduler.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <I18n.h>
 
-#include <algorithm>
 #include <cstring>
 
 #include "CrossPointSettings.h"
@@ -259,10 +257,13 @@ void XtcReaderActivity::renderPage() {
       uint8_t* frameBuffer = renderer.getFrameBuffer();
       if (frameBuffer) {
         memcpy(frameBuffer, bwBuffer, physicalBufferSize);
-        auto& scheduler = AdaptiveRefreshScheduler::getInstance();
-        scheduler.setScene(AdaptiveRefreshScheduler::SceneType::ReaderImage);
-        scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
-        renderer.displayBuffer();
+        if (pagesUntilFullRefresh <= 1) {
+          renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+          pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
+        } else {
+          renderer.displayBuffer();
+          pagesUntilFullRefresh--;
+        }
 
         memcpy(frameBuffer, lsbBuffer, physicalBufferSize);
         renderer.copyGrayscaleLsbBuffers();
@@ -340,10 +341,13 @@ void XtcReaderActivity::renderPage() {
     }
 
     // Display BW with conditional refresh based on pagesUntilFullRefresh
-    auto& scheduler = AdaptiveRefreshScheduler::getInstance();
-    scheduler.setScene(AdaptiveRefreshScheduler::SceneType::ReaderImage);
-    scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
-    renderer.displayBuffer();
+    if (pagesUntilFullRefresh <= 1) {
+      renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+      pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
+    } else {
+      renderer.displayBuffer();
+      pagesUntilFullRefresh--;
+    }
 
     // Pass 2: LSB buffer - mark DARK gray only (XTH value 1)
     // In LUT: 0 bit = apply gray effect, 1 bit = untouched
@@ -416,10 +420,13 @@ void XtcReaderActivity::renderPage() {
   // XTC pages already have status bar pre-rendered, no need to add our own
 
   // Display with appropriate refresh
-  auto& scheduler = AdaptiveRefreshScheduler::getInstance();
-  scheduler.setScene(AdaptiveRefreshScheduler::SceneType::ReaderImage);
-  scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
-  renderer.displayBuffer();
+  if (pagesUntilFullRefresh <= 1) {
+    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+    pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
+  } else {
+    renderer.displayBuffer();
+    pagesUntilFullRefresh--;
+  }
 
   LOG_DBG("XTR", "Rendered page %lu/%lu (%u-bit)", currentPage + 1, xtc->getPageCount(), bitDepth);
 }

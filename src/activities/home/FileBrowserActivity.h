@@ -20,13 +20,6 @@ class FileBrowserActivity final : public Activity {
   // Files state
   std::string basepath = "/";
   std::vector<std::string> files;
-  bool hasRenderedFrame = false;
-  size_t lastRenderedSelectorIndex = 0;
-  size_t lastRenderedPageStartIndex = 0;
-  size_t lastRenderedFileCount = 0;
-  bool lastRenderedShowActionHint = false;
-  bool lastRenderedSelectedIsFile = false;
-  std::string lastRenderedBasepath;
 
   // Data loading
   void loadFiles();

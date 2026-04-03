@@ -27,11 +27,6 @@ class RecentBooksActivity final : public Activity {
   std::vector<ScanFrame> scanStack;
   bool scanInProgress = false;
   size_t scannedEntryCount = 0;
-  bool hasRenderedFrame = false;
-  size_t lastRenderedSelectorIndex = 0;
-  size_t lastRenderedPageStartIndex = 0;
-  size_t lastRenderedBookCount = 0;
-  std::string lastRenderedSubtitle;
 
   void loadRecentBooks();
   void beginLibraryScan();

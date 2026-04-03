@@ -70,6 +70,7 @@ class GfxRenderer {
   void insertFont(int fontId, EpdFontFamily font);
   void setFontCacheManager(FontCacheManager* m) { fontCacheManager_ = m; }
   FontCacheManager* getFontCacheManager() const { return fontCacheManager_; }
+  bool isPrewarmScanning() const;
   const std::map<int, EpdFontFamily>& getFontMap() const { return fontMap; }
 
   // Orientation control (affects logical width/height and coordinate transforms)
@@ -85,7 +86,6 @@ class GfxRenderer {
   void displayBuffer() const;
   void displayBuffer(HalDisplay::RefreshMode refreshMode) const;
   void displayBuffer(HalDisplay::RefreshMode refreshMode, bool turnOffScreen) const;
-  void displayWindow(int x, int y, int width, int height) const;
   void invertScreen() const;
   void clearScreen(uint8_t color = 0xFF) const;
   void getOrientedViewableTRBL(int* outTop, int* outRight, int* outBottom, int* outLeft) const;

@@ -1,6 +1,6 @@
 #include "TxtReaderActivity.h"
 
-#include <AdaptiveRefreshScheduler.h>
+#include <BenchmarkManager.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
@@ -514,7 +514,9 @@ void TxtReaderActivity::renderPage() {
   renderLines();
   renderStatusBar();
 
-  AdaptiveRefreshScheduler::getInstance().setScene(AdaptiveRefreshScheduler::SceneType::ReaderText);
+  BENCHMARK.noteScenarioMetadata("render_path", SETTINGS.textAntiAliasing ? "text_aa" : "bw");
+  BENCHMARK.noteScenarioMetadata("refresh_policy", "refresh_cycle");
+  BENCHMARK.noteScenarioMetadata("content_class", "text");
   ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
 
   if (SETTINGS.textAntiAliasing) {

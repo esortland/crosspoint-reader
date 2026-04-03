@@ -1,10 +1,7 @@
 #include "SettingsActivity.h"
 
-#include <AdaptiveRefreshScheduler.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
-
-#include <algorithm>
 
 #include "ButtonRemapActivity.h"
 #include "CalibreSettingsActivity.h"
@@ -25,7 +22,6 @@ const StrId SettingsActivity::categoryNames[categoryCount] = {StrId::STR_CAT_DIS
 
 void SettingsActivity::onEnter() {
   Activity::onEnter();
-  hasRenderedFrame = false;
 
   // Build per-category vectors from the shared settings list
   displaySettings.clear();
@@ -232,10 +228,6 @@ void SettingsActivity::render(RenderLock&&) {
   const int contentHeight =
       pageHeight -
       (metrics.topPadding + metrics.headerHeight + metrics.tabBarHeight + metrics.buttonHintsHeight + metrics.verticalSpacing * 2);
-  const int rowHeight = metrics.listRowHeight;
-  const int pageItems = rowHeight > 0 ? std::max(1, contentHeight / rowHeight) : 1;
-  const int currentListIndex = selectedSettingIndex - 1;
-  const int pageStartIndex = currentListIndex >= 0 ? (currentListIndex / pageItems) * pageItems : -1;
   GUI.drawList(
       renderer,
       Rect{0, contentTop, pageWidth, contentHeight},
@@ -264,29 +256,5 @@ void SettingsActivity::render(RenderLock&&) {
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirmLabel, tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
-  auto& scheduler = AdaptiveRefreshScheduler::getInstance();
-  scheduler.setScene(AdaptiveRefreshScheduler::SceneType::UI);
-  scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
-
-  const bool canUseWindowUpdate = hasRenderedFrame && settingsCount > 0 && selectedCategoryIndex == lastRenderedCategoryIndex &&
-                                  settingsCount == lastRenderedSettingsCount && selectedSettingIndex > 0 &&
-                                  lastRenderedSettingIndex > 0 && pageStartIndex >= 0 &&
-                                  pageStartIndex == ((lastRenderedSettingIndex - 1) / pageItems) * pageItems;
-
-  if (canUseWindowUpdate && lastRenderedSettingIndex != selectedSettingIndex) {
-    const int previousRow = (lastRenderedSettingIndex - 1) % pageItems;
-    const int currentRow = (selectedSettingIndex - 1) % pageItems;
-    const int dirtyRowMin = std::min(previousRow, currentRow);
-    const int dirtyRowMax = std::max(previousRow, currentRow);
-    const int dirtyTop = std::max(contentTop, contentTop + dirtyRowMin * rowHeight - 4);
-    const int dirtyBottom = std::min(contentTop + contentHeight, contentTop + (dirtyRowMax + 1) * rowHeight + 4);
-    renderer.displayWindow(0, dirtyTop, pageWidth, dirtyBottom - dirtyTop);
-  } else {
-    renderer.displayBuffer();
-  }
-
-  hasRenderedFrame = true;
-  lastRenderedCategoryIndex = selectedCategoryIndex;
-  lastRenderedSettingIndex = selectedSettingIndex;
-  lastRenderedSettingsCount = settingsCount;
+  renderer.displayBuffer();
 }

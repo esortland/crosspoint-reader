@@ -35,6 +35,9 @@ The helper configures `Crosspoint-Emulator` against this repo with `BENCHMARK_MO
 <sd-root>/bench/runs/run-.../
 ```
 
+If the emulator exits with a non-zero status, the helper now fails the run instead of silently reporting success. Any
+persisted partial output still remains under `bench/runs` for inspection.
+
 Defaults:
 - `--scenario-set priority`
 - `--timeout-sec 600`
@@ -61,6 +64,19 @@ python3 scripts/run_benchmark_emulator.py \
 ```
 
 Each persisted run directory also includes the exact benchmark config used (`config.txt`) so before/after comparisons stay attributable.
+
+Supported `/bench/config.txt` keys:
+- `scenario_set=priority|full`
+- repeated `scenario=<name>`
+
+`scenario_set=priority` is environment-sensitive on purpose:
+- Layer A emulator `priority`: the current stress-oriented inner-loop pack, including image-heavy and sleep/wake coverage.
+- Layer B device `priority`: a safer default pack for real hardware smoke runs, currently:
+  - `turn_20_text_pages`
+  - `navigate_100_menu_moves`
+  - `settings_change_roundtrip`
+- Use `scenario_set=full` or explicit repeated `scenario=...` lines when you want the longer hardware run with
+  image-heavy, ghosting, and sleep/wake scenarios.
 
 Use Layer A for:
 - parser/layout timing
@@ -103,6 +119,9 @@ Copy the benchmark corpus to the SD card root so the device sees:
 /bench/corpus/books/...
 /bench/corpus/library/...
 ```
+
+For the current device benchmark flow, `priority` is the recommended starting point because it avoids the reboot-heavy
+sleep/wake scenario and the longer image/ghost stress passes unless you request them explicitly.
 
 The benchmark build will take over boot automatically and write results under:
 

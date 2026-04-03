@@ -61,6 +61,10 @@ class ActivityManager {
   // Whether to trigger a render after the current loop()
   // This variable must only be set by the main loop, to avoid race conditions
   bool requestedUpdate = false;
+  bool renderQueued = false;
+  bool sleepTransitionActive = false;
+
+  void queueRenderIfNeeded();
 
  public:
   explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput)

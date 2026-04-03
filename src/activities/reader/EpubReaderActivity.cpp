@@ -1,8 +1,8 @@
 #include "EpubReaderActivity.h"
 
+#include <BenchmarkManager.h>
 #include <Epub/Page.h>
 #include <Epub/blocks/TextBlock.h>
-#include <AdaptiveRefreshScheduler.h>
 #include <FontCacheManager.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
@@ -873,20 +873,17 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   LOG_DBG("ERS", "Heap: before=%lu after=%lu delta=%ld", heapBefore, heapAfter,
           (int32_t)heapAfter - (int32_t)heapBefore);
 
-  // Force special handling for pages with images when anti-aliasing is on
   const bool pageHasImages = page->hasImages();
-  bool imagePageWithAA = pageHasImages && SETTINGS.textAntiAliasing;
-  auto& scheduler = AdaptiveRefreshScheduler::getInstance();
-  scheduler.setScene(pageHasImages ? AdaptiveRefreshScheduler::SceneType::ReaderImage
-                                   : AdaptiveRefreshScheduler::SceneType::ReaderText);
-  scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
+  BENCHMARK.noteScenarioMetadata("render_path", SETTINGS.textAntiAliasing ? "text_aa" : "bw");
+  BENCHMARK.noteScenarioMetadata("refresh_policy", "refresh_cycle");
+  BENCHMARK.noteScenarioMetadata("content_class", pageHasImages ? "image" : "text");
 
   page->render(renderer, SETTINGS.getReaderFontId(), orientedMarginLeft, orientedMarginTop);
   renderStatusBar();
   fcm->logStats("bw_render");
   const auto tBwRender = millis();
 
-  if (imagePageWithAA) {
+  if (pageHasImages && SETTINGS.textAntiAliasing) {
     // Double FAST_REFRESH with selective image blanking (pablohc's technique):
     // HALF_REFRESH sets particles too firmly for the grayscale LUT to adjust.
     // Instead, blank only the image area and do two fast refreshes.
@@ -910,13 +907,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   }
   const auto tDisplay = millis();
 
-  // Save bw buffer to reset buffer state after grayscale data sync
-  renderer.storeBwBuffer();
-  const auto tBwStore = millis();
-
   // grayscale rendering
   // TODO: Only do this if font supports it
   if (SETTINGS.textAntiAliasing) {
+    if (!renderer.storeBwBuffer()) {
+      LOG_ERR("ERS", "Failed to store BW buffer for grayscale pass");
+      return;
+    }
+    const auto tBwStore = millis();
+
     renderer.clearScreen(0x00);
     renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
     page->render(renderer, SETTINGS.getReaderFontId(), orientedMarginLeft, orientedMarginTop);
@@ -947,15 +946,9 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
             tPrewarm - t0, tBwRender - tPrewarm, tDisplay - tBwRender, tBwStore - tDisplay, tGrayLsb - tBwStore,
             tGrayMsb - tGrayLsb, tGrayDisplay - tGrayMsb, tBwRestore - tGrayDisplay, tEnd - t0);
   } else {
-    // restore the bw data
-    renderer.restoreBwBuffer();
-    const auto tBwRestore = millis();
-
     const auto tEnd = millis();
-    LOG_DBG("ERS",
-            "Page render: prewarm=%lums bw_render=%lums display=%lums bw_store=%lums bw_restore=%lums total=%lums",
-            tPrewarm - t0, tBwRender - tPrewarm, tDisplay - tBwRender, tBwStore - tDisplay, tBwRestore - tBwStore,
-            tEnd - t0);
+    LOG_DBG("ERS", "Page render: prewarm=%lums bw_render=%lums display=%lums total=%lums", tPrewarm - t0,
+            tBwRender - tPrewarm, tDisplay - tBwRender, tEnd - t0);
   }
 }
 

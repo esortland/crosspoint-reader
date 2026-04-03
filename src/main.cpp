@@ -1,5 +1,4 @@
 #include <Arduino.h>
-#include <AdaptiveRefreshScheduler.h>
 #include <Epub.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
@@ -190,7 +189,6 @@ void enterDeepSleep() {
 
   RenderLock renderLock;
   activityManager.goToSleep(renderLock);
-  AdaptiveRefreshScheduler::getInstance().invalidate();
   display.deepSleep();
   LOG_DBG("MAIN", "Power button press calibration value: %lu ms", t2 - t1);
   LOG_DBG("MAIN", "Entering deep sleep");

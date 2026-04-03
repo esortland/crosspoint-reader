@@ -6,9 +6,6 @@
       "name": "hal"
     },
     {
-      "name": "AdaptiveRefreshScheduler"
-    },
-    {
       "name": "EpdFont"
     }
   ]
