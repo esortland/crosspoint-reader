@@ -1,11 +1,13 @@
 #include "RecentBooksActivity.h"
 
+#include <AdaptiveRefreshScheduler.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
 
 #include <algorithm>
 
+#include "CrossPointSettings.h"
 #include "FsHelpers.h"
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
@@ -146,6 +148,7 @@ void RecentBooksActivity::stepLibraryScan(const size_t budget) {
 void RecentBooksActivity::onEnter() {
   Activity::onEnter();
 
+  hasRenderedFrame = false;
   // Load data
   loadRecentBooks();
   beginLibraryScan();
@@ -155,6 +158,7 @@ void RecentBooksActivity::onEnter() {
 }
 
 void RecentBooksActivity::onExit() {
+  hasRenderedFrame = false;
   Activity::onExit();
   recentBooks.clear();
   scannedBooks.clear();
@@ -218,6 +222,9 @@ void RecentBooksActivity::render(RenderLock&&) {
 
   const int contentTop = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
   const int contentHeight = pageHeight - contentTop - metrics.buttonHintsHeight - metrics.verticalSpacing;
+  const int rowHeight = metrics.listWithSubtitleRowHeight;
+  const int pageItems = rowHeight > 0 ? std::max(1, contentHeight / rowHeight) : 1;
+  const size_t pageStartIndex = recentBooks.empty() ? 0 : (selectorIndex / pageItems) * pageItems;
 
   if (recentBooks.empty()) {
     renderer.drawText(UI_10_FONT_ID, metrics.contentSidePadding, contentTop + 20, tr(STR_NO_FILES_FOUND));
@@ -232,5 +239,30 @@ void RecentBooksActivity::render(RenderLock&&) {
   const auto labels = mappedInput.mapLabels(tr(STR_HOME), tr(STR_OPEN), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
-  renderer.displayBuffer();
+  auto& scheduler = AdaptiveRefreshScheduler::getInstance();
+  scheduler.setScene(AdaptiveRefreshScheduler::SceneType::UI);
+  scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
+
+  const bool canUseWindowUpdate =
+      hasRenderedFrame && !recentBooks.empty() && lastRenderedBookCount == recentBooks.size() &&
+      lastRenderedPageStartIndex == pageStartIndex && lastRenderedSubtitle == subtitle &&
+      lastRenderedSelectorIndex != selectorIndex;
+
+  if (canUseWindowUpdate) {
+    const int previousRow = static_cast<int>(lastRenderedSelectorIndex % pageItems);
+    const int currentRow = static_cast<int>(selectorIndex % pageItems);
+    const int dirtyRowMin = std::min(previousRow, currentRow);
+    const int dirtyRowMax = std::max(previousRow, currentRow);
+    const int dirtyTop = std::max(contentTop, contentTop + dirtyRowMin * rowHeight - 4);
+    const int dirtyBottom = std::min(contentTop + contentHeight, contentTop + (dirtyRowMax + 1) * rowHeight + 4);
+    renderer.displayWindow(0, dirtyTop, pageWidth, dirtyBottom - dirtyTop);
+  } else {
+    renderer.displayBuffer();
+  }
+
+  hasRenderedFrame = true;
+  lastRenderedSelectorIndex = selectorIndex;
+  lastRenderedPageStartIndex = pageStartIndex;
+  lastRenderedBookCount = recentBooks.size();
+  lastRenderedSubtitle = subtitle;
 }

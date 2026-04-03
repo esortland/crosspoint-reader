@@ -72,4 +72,12 @@ class TxtReaderActivity final : public Activity {
   void loop() override;
   void render(RenderLock&&) override;
   bool isReaderActivity() const override { return true; }
+
+#ifdef BENCHMARK_MODE
+  bool benchRender();
+  bool benchTurnPage(bool isForwardTurn);
+  bool benchApplyOrientation(uint8_t orientation);
+  int benchGetCurrentPage() const { return currentPage; }
+  int benchGetTotalPages() const { return totalPages; }
+#endif
 };

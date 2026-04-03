@@ -1,8 +1,12 @@
 #pragma once
 
+#include <BenchmarkManager.h>
+#include <AdaptiveRefreshScheduler.h>
 #include <CrossPointSettings.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
+
+#include <algorithm>
 
 #include "MappedInputManager.h"
 
@@ -50,13 +54,11 @@ inline PageTurnResult detectPageTurn(const MappedInputManager& input) {
 }
 
 inline void displayWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntilFullRefresh) {
-  if (pagesUntilFullRefresh <= 1) {
-    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
-    pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
-  } else {
-    renderer.displayBuffer();
-    pagesUntilFullRefresh--;
-  }
+  (void)pagesUntilFullRefresh;
+  auto& scheduler = AdaptiveRefreshScheduler::getInstance();
+  scheduler.setScene(AdaptiveRefreshScheduler::SceneType::ReaderText);
+  scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
+  renderer.displayBuffer();
 }
 
 // Grayscale anti-aliasing pass. Renders content twice (LSB + MSB) to build

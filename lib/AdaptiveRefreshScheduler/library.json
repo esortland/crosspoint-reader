@@ -1,0 +1,9 @@
+{
+  "name": "AdaptiveRefreshScheduler",
+  "version": "1.0.0",
+  "dependencies": [
+    {
+      "name": "hal"
+    }
+  ]
+}

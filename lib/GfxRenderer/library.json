@@ -1,0 +1,15 @@
+{
+  "name": "GfxRenderer",
+  "version": "1.0.0",
+  "dependencies": [
+    {
+      "name": "hal"
+    },
+    {
+      "name": "AdaptiveRefreshScheduler"
+    },
+    {
+      "name": "EpdFont"
+    }
+  ]
+}

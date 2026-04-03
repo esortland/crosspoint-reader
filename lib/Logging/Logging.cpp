@@ -5,6 +5,8 @@
 #define MAX_ENTRY_LEN 256
 #define MAX_LOG_LINES 16
 
+MySerialImpl MySerialImpl::instance;
+
 // Simple ring buffer log, useful for error reporting when we encounter a crash
 RTC_NOINIT_ATTR char logMessages[MAX_LOG_LINES][MAX_ENTRY_LEN];
 RTC_NOINIT_ATTR size_t logHead = 0;
@@ -15,6 +17,25 @@ RTC_NOINIT_ATTR size_t logHead = 0;
 // never properly initialized.
 RTC_NOINIT_ATTR uint32_t rtcLogMagic;
 static constexpr uint32_t LOG_RTC_MAGIC = 0xDEADBEEF;
+
+size_t MySerialImpl::printf(const char* format, ...) {
+  char buf[MAX_ENTRY_LEN];
+  va_list args;
+  va_start(args, format);
+  const int written = vsnprintf(buf, sizeof(buf), format, args);
+  va_end(args);
+  if (written <= 0) {
+    return 0;
+  }
+  const size_t clamped = static_cast<size_t>(written >= MAX_ENTRY_LEN ? (MAX_ENTRY_LEN - 1) : written);
+  return logSerial.write(reinterpret_cast<const uint8_t*>(buf), clamped);
+}
+
+size_t MySerialImpl::write(uint8_t b) { return logSerial.write(b); }
+
+size_t MySerialImpl::write(const uint8_t* buffer, size_t size) { return logSerial.write(buffer, size); }
+
+void MySerialImpl::flush() { logSerial.flush(); }
 
 void addToLogRingBuffer(const char* message) {
   // Add the message to the ring buffer, overwriting old messages if necessary.

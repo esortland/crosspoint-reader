@@ -1,8 +1,14 @@
 #include "GfxRenderer.h"
 
+#include <cassert>
+
+#include <AdaptiveRefreshScheduler.h>
+#include <BenchmarkManager.h>
 #include <FontDecompressor.h>
 #include <Logging.h>
 #include <Utf8.h>
+
+#include <algorithm>
 
 #include "FontCacheManager.h"
 
@@ -31,6 +37,8 @@ void GfxRenderer::begin() {
 }
 
 void GfxRenderer::insertFont(const int fontId, EpdFontFamily font) { fontMap.insert({fontId, font}); }
+
+namespace {
 
 // Translate logical (x,y) coordinates to physical panel coordinates based on current orientation
 // This should always be inlined for better performance
@@ -65,6 +73,41 @@ static inline void rotateCoordinates(const GfxRenderer::Orientation orientation,
     }
   }
 }
+
+struct PhysicalRect {
+  int x;
+  int y;
+  int width;
+  int height;
+};
+
+PhysicalRect toPhysicalRect(const GfxRenderer::Orientation orientation, const int x, const int y, const int width,
+                            const int height) {
+  int phyX[4] = {};
+  int phyY[4] = {};
+
+  rotateCoordinates(orientation, x, y, &phyX[0], &phyY[0]);
+  rotateCoordinates(orientation, x + width - 1, y, &phyX[1], &phyY[1]);
+  rotateCoordinates(orientation, x, y + height - 1, &phyX[2], &phyY[2]);
+  rotateCoordinates(orientation, x + width - 1, y + height - 1, &phyX[3], &phyY[3]);
+
+  const auto [minXIt, maxXIt] = std::minmax_element(std::begin(phyX), std::end(phyX));
+  const auto [minYIt, maxYIt] = std::minmax_element(std::begin(phyY), std::end(phyY));
+
+  const int minX = std::clamp(*minXIt, 0, static_cast<int>(HalDisplay::DISPLAY_WIDTH) - 1);
+  const int maxX = std::clamp(*maxXIt, 0, static_cast<int>(HalDisplay::DISPLAY_WIDTH) - 1);
+  const int minY = std::clamp(*minYIt, 0, static_cast<int>(HalDisplay::DISPLAY_HEIGHT) - 1);
+  const int maxY = std::clamp(*maxYIt, 0, static_cast<int>(HalDisplay::DISPLAY_HEIGHT) - 1);
+
+  return {
+      .x = minX,
+      .y = minY,
+      .width = maxX - minX + 1,
+      .height = maxY - minY + 1,
+  };
+}
+
+}  // namespace
 
 enum class TextRotation { None, Rotated90CW };
 
@@ -827,10 +870,75 @@ void GfxRenderer::invertScreen() const {
   }
 }
 
+void GfxRenderer::displayBuffer() const {
+  auto elapsed = millis() - start_ms;
+  LOG_DBG("GFX", "Time = %lu ms from clearScreen to displayBuffer", elapsed);
+  BENCHMARK.captureFramebufferDiff(frameBuffer, HalDisplay::BUFFER_SIZE);
+
+  const auto decision =
+      AdaptiveRefreshScheduler::getInstance().planAutoRefresh(frameBuffer, HalDisplay::BUFFER_SIZE);
+  BENCHMARK.noteRefreshReason(decision.reason);
+  BENCHMARK.noteAdaptiveRefresh(decision.dirtyTilePercent, decision.densityDeltaPercent, decision.ghostScore,
+                                decision.partialsSinceStrongRefresh);
+  display.displayBuffer(decision.mode, fadingFix);
+}
+
 void GfxRenderer::displayBuffer(const HalDisplay::RefreshMode refreshMode) const {
   auto elapsed = millis() - start_ms;
   LOG_DBG("GFX", "Time = %lu ms from clearScreen to displayBuffer", elapsed);
-  display.displayBuffer(refreshMode, fadingFix);
+  BENCHMARK.captureFramebufferDiff(frameBuffer, HalDisplay::BUFFER_SIZE);
+  const auto decision =
+      AdaptiveRefreshScheduler::getInstance().noteExplicitRefresh(frameBuffer, HalDisplay::BUFFER_SIZE, refreshMode);
+  BENCHMARK.noteRefreshReason(decision.reason);
+  BENCHMARK.noteAdaptiveRefresh(decision.dirtyTilePercent, decision.densityDeltaPercent, decision.ghostScore,
+                                decision.partialsSinceStrongRefresh);
+  display.displayBuffer(decision.mode, fadingFix);
+}
+
+void GfxRenderer::displayBuffer(const HalDisplay::RefreshMode refreshMode, const bool turnOffScreen) const {
+  auto elapsed = millis() - start_ms;
+  LOG_DBG("GFX", "Time = %lu ms from clearScreen to displayBuffer", elapsed);
+  BENCHMARK.captureFramebufferDiff(frameBuffer, HalDisplay::BUFFER_SIZE);
+  const auto decision =
+      AdaptiveRefreshScheduler::getInstance().noteExplicitRefresh(frameBuffer, HalDisplay::BUFFER_SIZE, refreshMode);
+  BENCHMARK.noteRefreshReason(decision.reason);
+  BENCHMARK.noteAdaptiveRefresh(decision.dirtyTilePercent, decision.densityDeltaPercent, decision.ghostScore,
+                                decision.partialsSinceStrongRefresh);
+  display.displayBuffer(decision.mode, fadingFix || turnOffScreen);
+}
+
+void GfxRenderer::displayWindow(const int x, const int y, const int width, const int height) const {
+  if (width <= 0 || height <= 0) {
+    return;
+  }
+
+  auto physical = toPhysicalRect(orientation, x, y, width, height);
+  if (physical.width <= 0 || physical.height <= 0) {
+    return;
+  }
+
+  const int alignedX = std::max(0, physical.x & ~0x7);
+  const int alignedEndX = std::min(static_cast<int>(HalDisplay::DISPLAY_WIDTH), (physical.x + physical.width + 7) & ~0x7);
+  const int alignedWidth = alignedEndX - alignedX;
+
+  if (alignedX == 0 && physical.y == 0 && alignedWidth == static_cast<int>(HalDisplay::DISPLAY_WIDTH) &&
+      physical.height == static_cast<int>(HalDisplay::DISPLAY_HEIGHT)) {
+    displayBuffer();
+    return;
+  }
+
+  auto elapsed = millis() - start_ms;
+  LOG_DBG("GFX", "Time = %lu ms from clearScreen to displayWindow", elapsed);
+  BENCHMARK.captureFramebufferDiff(frameBuffer, HalDisplay::BUFFER_SIZE);
+
+  const auto decision =
+      AdaptiveRefreshScheduler::getInstance().noteExplicitRefresh(frameBuffer, HalDisplay::BUFFER_SIZE,
+                                                                  HalDisplay::FAST_REFRESH);
+  BENCHMARK.noteRefreshReason("window_fast");
+  BENCHMARK.noteAdaptiveRefresh(decision.dirtyTilePercent, decision.densityDeltaPercent, decision.ghostScore,
+                                decision.partialsSinceStrongRefresh);
+  display.displayWindow(static_cast<uint16_t>(alignedX), static_cast<uint16_t>(physical.y),
+                        static_cast<uint16_t>(alignedWidth), static_cast<uint16_t>(physical.height));
 }
 
 std::string GfxRenderer::truncatedText(const int fontId, const char* text, const int maxWidth,
@@ -1105,6 +1213,8 @@ void GfxRenderer::copyGrayscaleLsbBuffers() const { display.copyGrayscaleLsbBuff
 void GfxRenderer::copyGrayscaleMsbBuffers() const { display.copyGrayscaleMsbBuffers(frameBuffer); }
 
 void GfxRenderer::displayGrayBuffer() const { display.displayGrayBuffer(fadingFix); }
+
+void GfxRenderer::displayGrayBuffer(const bool turnOffScreen) const { display.displayGrayBuffer(fadingFix || turnOffScreen); }
 
 void GfxRenderer::freeBwBufferChunks() {
   for (auto& bwBufferChunk : bwBufferChunks) {

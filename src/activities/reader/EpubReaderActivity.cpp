@@ -2,6 +2,7 @@
 
 #include <Epub/Page.h>
 #include <Epub/blocks/TextBlock.h>
+#include <AdaptiveRefreshScheduler.h>
 #include <FontCacheManager.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
@@ -873,7 +874,12 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
           (int32_t)heapAfter - (int32_t)heapBefore);
 
   // Force special handling for pages with images when anti-aliasing is on
-  bool imagePageWithAA = page->hasImages() && SETTINGS.textAntiAliasing;
+  const bool pageHasImages = page->hasImages();
+  bool imagePageWithAA = pageHasImages && SETTINGS.textAntiAliasing;
+  auto& scheduler = AdaptiveRefreshScheduler::getInstance();
+  scheduler.setScene(pageHasImages ? AdaptiveRefreshScheduler::SceneType::ReaderImage
+                                   : AdaptiveRefreshScheduler::SceneType::ReaderText);
+  scheduler.setStrongRefreshInterval(static_cast<uint8_t>(std::max(1, SETTINGS.getRefreshFrequency())));
 
   page->render(renderer, SETTINGS.getReaderFontId(), orientedMarginLeft, orientedMarginTop);
   renderStatusBar();
@@ -1280,6 +1286,93 @@ void EpubReaderActivity::showReadingStats() {
       std::make_unique<ReaderStatsActivity>(renderer, mappedInput, tr(STR_READING_STATS), std::move(lines)),
       [this](const ActivityResult&) { requestUpdate(); });
 }
+
+#ifdef BENCHMARK_MODE
+bool EpubReaderActivity::benchRender() {
+  if (!epub) {
+    return false;
+  }
+
+  RenderLock lock(*this);
+  render(std::move(lock));
+  return true;
+}
+
+bool EpubReaderActivity::benchTurnPage(const bool isForwardTurn) {
+  if (!epub) {
+    return false;
+  }
+  if (!section && !benchRender()) {
+    return false;
+  }
+  if (!section && currentSpineIndex != epub->getSpineItemsCount()) {
+    return false;
+  }
+
+  if (section || currentSpineIndex < epub->getSpineItemsCount()) {
+    pageTurn(isForwardTurn);
+  }
+  return benchRender();
+}
+
+bool EpubReaderActivity::benchJumpToChapter(const int targetSpineIndex, const bool goToLastPage) {
+  if (!epub) {
+    return false;
+  }
+
+  const int spineCount = epub->getSpineItemsCount();
+  if (spineCount <= 0) {
+    return false;
+  }
+
+  const int clampedIndex = std::max(0, std::min(targetSpineIndex, spineCount - 1));
+  {
+    RenderLock lock(*this);
+    currentSpineIndex = clampedIndex;
+    nextPageNumber = goToLastPage ? UINT16_MAX : 0;
+    section.reset();
+  }
+  return benchRender();
+}
+
+bool EpubReaderActivity::benchJumpToPercent(const int percent) {
+  jumpToPercent(percent);
+  return benchRender();
+}
+
+bool EpubReaderActivity::benchApplyOrientation(const uint8_t orientation) {
+  if (SETTINGS.orientation == orientation) {
+    return benchRender();
+  }
+
+  {
+    RenderLock lock(*this);
+    if (section) {
+      cachedSpineIndex = currentSpineIndex;
+      cachedChapterTotalPageCount = section->pageCount;
+      nextPageNumber = section->currentPage;
+    }
+    SETTINGS.orientation = orientation;
+    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+    section.reset();
+  }
+  return benchRender();
+}
+
+int EpubReaderActivity::benchGetCurrentPageNumber() const {
+  if (section) {
+    return section->currentPage;
+  }
+  return nextPageNumber == UINT16_MAX ? std::max(0, cachedChapterTotalPageCount - 1) : nextPageNumber;
+}
+
+int EpubReaderActivity::benchGetCurrentChapterPageCount() const {
+  if (section) {
+    return section->pageCount;
+  }
+  return cachedChapterTotalPageCount;
+}
+#endif
 
 void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool savePosition) {
   if (!epub) return;

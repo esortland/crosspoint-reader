@@ -186,8 +186,26 @@ void ActivityManager::goToReader(std::string path) {
 }
 
 void ActivityManager::goToSleep() {
-  replaceActivity(std::make_unique<SleepActivity>(renderer, mappedInput));
-  loop();  // Important: sleep screen must be rendered immediately, the caller will go to sleep right after this returns
+  RenderLock lock;
+  goToSleep(lock);
+}
+
+void ActivityManager::goToSleep(const RenderLock& lock) {
+  requestedUpdate = false;
+  pendingActivity.reset();
+  pendingAction = PendingAction::None;
+
+  if (currentActivity) {
+    exitActivity(lock);
+  }
+
+  while (!stackActivities.empty()) {
+    stackActivities.back()->onExit();
+    stackActivities.pop_back();
+  }
+
+  currentActivity = std::make_unique<SleepActivity>(renderer, mappedInput);
+  currentActivity->onEnter();
 }
 
 void ActivityManager::goToBoot() { replaceActivity(std::make_unique<BootActivity>(renderer, mappedInput)); }

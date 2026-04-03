@@ -86,4 +86,16 @@ class EpubReaderActivity final : public Activity {
   void loop() override;
   void render(RenderLock&& lock) override;
   bool isReaderActivity() const override { return true; }
+
+#ifdef BENCHMARK_MODE
+  bool benchRender();
+  bool benchTurnPage(bool isForwardTurn);
+  bool benchJumpToChapter(int targetSpineIndex, bool goToLastPage = false);
+  bool benchJumpToPercent(int percent);
+  bool benchApplyOrientation(uint8_t orientation);
+  int benchGetCurrentPageNumber() const;
+  int benchGetCurrentChapterPageCount() const;
+  int benchGetCurrentSpineIndex() const { return currentSpineIndex; }
+  int benchGetSpineCount() const { return epub ? epub->getSpineItemsCount() : 0; }
+#endif
 };

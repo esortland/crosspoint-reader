@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <AdaptiveRefreshScheduler.h>
 #include <Epub.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
@@ -22,6 +23,7 @@
 #include "RecentBooksStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "benchmark/BenchmarkRunner.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/ButtonNavigator.h"
@@ -186,8 +188,9 @@ void enterDeepSleep() {
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
   APP_STATE.saveToFile();
 
-  activityManager.goToSleep();
-
+  RenderLock renderLock;
+  activityManager.goToSleep(renderLock);
+  AdaptiveRefreshScheduler::getInstance().invalidate();
   display.deepSleep();
   LOG_DBG("MAIN", "Power button press calibration value: %lu ms", t2 - t1);
   LOG_DBG("MAIN", "Entering deep sleep");
@@ -291,6 +294,13 @@ void setup() {
   APP_STATE.loadFromFile();
   RECENT_BOOKS.loadFromFile();
 
+#ifdef BENCHMARK_MODE
+  renderer.setFadingFix(SETTINGS.fadingFix);
+  waitForPowerRelease();
+  BenchmarkRunner::begin(renderer, mappedInputManager, gpio);
+  return;
+#endif
+
   // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity
   // crashed (indicated by readerActivityLoadCount > 0)
   if (APP_STATE.openEpubPath.empty() || !APP_STATE.lastSleepFromReader ||
@@ -316,6 +326,13 @@ void loop() {
 
   gpio.update();
 
+#ifdef BENCHMARK_MODE
+  if (BenchmarkRunner::isActive()) {
+    BenchmarkRunner::loop();
+    return;
+  }
+#endif
+
   renderer.setFadingFix(SETTINGS.fadingFix);
 
   if (Serial && millis() - lastMemPrint >= 10000) {
@@ -324,7 +341,9 @@ void loop() {
     lastMemPrint = millis();
   }
 
-  // Handle incoming serial commands,
+#if !defined(CROSSPOINT_EMULATED) || CROSSPOINT_EMULATED == 0
+  // Handle incoming serial commands.
+  // The emulator benchmark path uses direct framebuffer checkpoint saves instead.
   // nb: we use logSerial from logging to avoid deprecation warnings
   if (logSerial.available() > 0) {
     String line = logSerial.readStringUntil('\n');
@@ -339,6 +358,7 @@ void loop() {
       }
     }
   }
+#endif
 
   // Check for any user activity (button press or release) or active background work
   static unsigned long lastActivityTime = millis();

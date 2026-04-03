@@ -1,6 +1,7 @@
 #define HAL_STORAGE_IMPL
 #include "HalStorage.h"
 
+#include <BenchmarkManager.h>
 #include <FS.h>  // need to be included before SdFat.h for compatibility with FS.h's File class
 #include <Logging.h>
 #include <SDCardManager.h>
@@ -38,18 +39,35 @@ std::vector<String> HalStorage::listFiles(const char* path, int maxFiles) {
   HAL_STORAGE_WRAPPED_CALL(listFiles, path, maxFiles);
 }
 
-String HalStorage::readFile(const char* path) { HAL_STORAGE_WRAPPED_CALL(readFile, path); }
+String HalStorage::readFile(const char* path) {
+  HalStorage::StorageLock lock;
+  String result = SDCard.readFile(path);
+  if (result.length() > 0) {
+    BENCHMARK.noteStorageRead(result.length());
+  }
+  return result;
+}
 
 bool HalStorage::readFileToStream(const char* path, Print& out, size_t chunkSize) {
   HAL_STORAGE_WRAPPED_CALL(readFileToStream, path, out, chunkSize);
 }
 
 size_t HalStorage::readFileToBuffer(const char* path, char* buffer, size_t bufferSize, size_t maxBytes) {
-  HAL_STORAGE_WRAPPED_CALL(readFileToBuffer, path, buffer, bufferSize, maxBytes);
+  HalStorage::StorageLock lock;
+  const size_t readBytes = SDCard.readFileToBuffer(path, buffer, bufferSize, maxBytes);
+  if (readBytes > 0) {
+    BENCHMARK.noteStorageRead(readBytes);
+  }
+  return readBytes;
 }
 
 bool HalStorage::writeFile(const char* path, const String& content) {
-  HAL_STORAGE_WRAPPED_CALL(writeFile, path, content);
+  HalStorage::StorageLock lock;
+  const bool ok = SDCard.writeFile(path, content);
+  if (ok) {
+    BENCHMARK.noteStorageWrite(content.length());
+  }
+  return ok;
 }
 
 bool HalStorage::ensureDirectoryExists(const char* path) { HAL_STORAGE_WRAPPED_CALL(ensureDirectoryExists, path); }
@@ -142,10 +160,42 @@ bool HalFile::seekCur(int64_t offset) { HAL_FILE_WRAPPED_CALL(seekCur, offset); 
 bool HalFile::seekSet(size_t offset) { HAL_FILE_WRAPPED_CALL(seekSet, offset); }
 int HalFile::available() const { HAL_FILE_WRAPPED_CALL(available, ); }
 size_t HalFile::position() const { HAL_FILE_WRAPPED_CALL(position, ); }
-int HalFile::read(void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(read, buf, count); }
-int HalFile::read() { HAL_FILE_WRAPPED_CALL(read, ); }
-size_t HalFile::write(const void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(write, buf, count); }
-size_t HalFile::write(uint8_t b) { HAL_FILE_WRAPPED_CALL(write, b); }
+int HalFile::read(void* buf, size_t count) {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  const int readBytes = impl->file.read(buf, count);
+  if (readBytes > 0) {
+    BENCHMARK.noteStorageRead(static_cast<size_t>(readBytes));
+  }
+  return readBytes;
+}
+int HalFile::read() {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  const int value = impl->file.read();
+  if (value >= 0) {
+    BENCHMARK.noteStorageRead(1);
+  }
+  return value;
+}
+size_t HalFile::write(const void* buf, size_t count) {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  const size_t written = impl->file.write(buf, count);
+  if (written > 0) {
+    BENCHMARK.noteStorageWrite(written);
+  }
+  return written;
+}
+size_t HalFile::write(uint8_t b) {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  const size_t written = impl->file.write(b);
+  if (written > 0) {
+    BENCHMARK.noteStorageWrite(written);
+  }
+  return written;
+}
 bool HalFile::rename(const char* newPath) { HAL_FILE_WRAPPED_CALL(rename, newPath); }
 bool HalFile::isDirectory() const { HAL_FILE_FORWARD_CALL(isDirectory, ); }  // already thread-safe, no need to wrap
 void HalFile::rewindDirectory() { HAL_FILE_WRAPPED_CALL(rewindDirectory, ); }
